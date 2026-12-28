@@ -1,5 +1,5 @@
 //! Video frames as cameras and phones store them: BT.709 YUV 4:2:0, 8 or 10 bits, or RGBA.
-use crate::color::{tables, Px, Tables};
+use crate::color::{split, tables, Px};
 use crate::error::{err, Result};
 use crate::render::dither;
 use rayon::prelude::*;
@@ -90,10 +90,10 @@ impl View<'_> {
         let c = &self.uv[(y / 2) * self.uv_stride..];
         let k = x / 2 * 2;
         let (u, v) = ((self.sample(c, k) - 128.0) / cs, (self.sample(c, k + 1) - 128.0) / cs);
-        to_rgb(t, (self.sample(row, x) - off) / ys, u, v)
+        to_rgb((self.sample(row, x) - off) / ys, u, v).map(|v| t.linear(v))
     }
 
-    /// Rows from `y0` on as linear light. The frame must have passed `check`.
+    /// Rows from `y0` on, encoded 0..1. The frame must have passed `check`.
     pub fn read_rows(&self, y0: usize, out: &mut [Px]) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -108,11 +108,10 @@ impl View<'_> {
 
     #[inline(always)]
     fn read_plain(&self, y0: usize, out: &mut [Px]) {
-        let t = tables();
         if self.format == Format::Rgba8 {
             for (i, o) in out.chunks_exact_mut(self.w).enumerate() {
                 for (o, p) in o.iter_mut().zip(self.data[(y0 + i) * self.stride..].chunks_exact(4)) {
-                    *o = [t.lin8[p[0] as usize], t.lin8[p[1] as usize], t.lin8[p[2] as usize]];
+                    *o = [0, 1, 2].map(|c| p[c] as f32 * (1.0 / 255.0));
                 }
             }
             return;
@@ -135,22 +134,26 @@ impl View<'_> {
             let row = &self.data[y * self.stride..];
             for (x, o) in o.iter_mut().enumerate() {
                 let (c, n) = (line[x / 2], line[x.div_ceil(2)]);
-                *o = to_rgb(t, (self.sample(row, x) - off) / ys, 0.5 * (c[0] + n[0]), 0.5 * (c[1] + n[1]));
+                *o = to_rgb((self.sample(row, x) - off) / ys, 0.5 * (c[0] + n[0]), 0.5 * (c[1] + n[1]));
             }
         }
     }
 }
 
 #[inline(always)]
-fn to_rgb(t: &Tables, l: f32, u: f32, v: f32) -> Px {
-    [t.linear(l + 1.5748 * v), t.linear(l - 0.187324 * u - 0.468124 * v), t.linear(l + 1.8556 * u)]
+fn to_rgb(l: f32, u: f32, v: f32) -> Px {
+    [l + 1.5748 * v, l - 0.187324 * u - 0.468124 * v, l + 1.8556 * u].map(|v| v.max(0.0).min(1.0))
 }
 
 /// Read a frame as linear light.
 pub fn read(f: &View) -> Result<Vec<Px>> {
     f.check()?;
     let mut out = vec![[0f32; 3]; f.w * f.h];
-    out.par_chunks_mut(f.w * BAND).enumerate().for_each(|(i, o)| f.read_rows(i * BAND, o));
+    out.par_chunks_mut(f.w * BAND).enumerate().for_each(|(i, o)| {
+        let t = tables();
+        f.read_rows(i * BAND, o);
+        o.iter_mut().for_each(|p| *p = p.map(|v| t.linear(v)));
+    });
     Ok(out)
 }
 
@@ -213,10 +216,10 @@ fn write_rows(px: &[Px], w: usize, y0: usize, format: Format, full: bool, d: &mu
     let (off, ys, cs) = scale(full);
     let put = |d: &mut [u8], i: usize, v: f32, n: f32| {
         if deep {
-            let q = ((v * 4.0 + 0.5 + n).clamp(0.0, 1023.0) as u16) << 6;
+            let q = (split(v * 4.0 + 0.5 + n, 1023.0).0 as u16) << 6;
             d[2 * i..2 * i + 2].copy_from_slice(&q.to_le_bytes());
         } else {
-            d[i] = (v + 0.5 + n).clamp(0.0, 255.0) as u8;
+            d[i] = split(v + 0.5 + n, 255.0).0 as u8;
         }
     };
     let mut c = vec![[0f32; 2]; w];

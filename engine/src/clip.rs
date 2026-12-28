@@ -246,7 +246,13 @@ pub fn render_frame(f: &View, out: &mut ViewMut, e: Option<&Edits>, seconds: f64
     if (w, h) != (out.w, out.h) {
         return err("bad_argument", "input and output frames must have the same size");
     }
-    let Some(e) = e else { return frame::write_bands(out, |y0, o| f.read_rows(y0, o)) };
+    let Some(e) = e else {
+        return frame::write_bands(out, |y0, o| {
+            let t = crate::color::tables();
+            f.read_rows(y0, o);
+            o.iter_mut().for_each(|p| *p = p.map(|v| t.linear(v)));
+        });
+    };
     let small = small_copy(f)?;
     let (v, m) = e.at(seconds);
     let r = Renderer::new(v, m, &small);

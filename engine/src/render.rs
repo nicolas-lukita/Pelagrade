@@ -1,7 +1,7 @@
 //! Apply edits to pixels. The order of steps is fixed and never depends on which slider
 //! moved last: noise, haze, red, white balance, tone, color, definition, sharpness, vignette.
 use crate::analyze::{recover_red, remove_haze, weights, Measured, Weights};
-use crate::color::{from_oklab, luma, smoothstep, tables, to_oklab, Px, Tables, LUMA};
+use crate::color::{between, from_oklab, luma, smoothstep, split, tables, to_oklab, Px, Tables, LUMA};
 use crate::edits::Values;
 use crate::plane::{gauss, gauss_here, sample, Plane, Rgb};
 use crate::tuning;
@@ -156,20 +156,25 @@ impl Renderer {
 
     /// Render the rows in `want` on the current thread. `px` also holds up to `margin` rows
     /// before and after them, which are left unfinished. `place` belongs to its first row.
+    /// Pixels come in encoded, as video stores them, and leave as linear light.
     pub fn run_band(&self, px: &mut [Px], w: usize, place: &Place, long: f32, want: std::ops::Range<usize>) {
-        if self.neutral {
-            return;
-        }
+        let t = tables();
         let rows = px.len() / w;
         let r = (long / 1000.0).round() as usize;
         let sharp = if self.v.sharpness > 0.0 { (sharp_sigma(long) * 4.0).round() as usize } else { 0 };
         let (from, to) = (want.start.saturating_sub(sharp), (want.end + sharp).min(rows));
         if self.v.noise > 0.0 && r > 0 {
             RG.with_borrow_mut(|rg| {
-                rg.resize(px.len(), [0.0; 2]);
-                red_green(px, rg);
+                rg.clear();
+                rg.extend(px.iter().map(|p| [p[0], p[1]]));
                 guided_red(rg, from, &mut px[from * w..to * w], w, r, self.v.noise / 100.0);
             });
+        }
+        for p in &mut px[from * w..to * w] {
+            *p = p.map(|v| t.linear(v));
+        }
+        if self.neutral {
+            return;
         }
         for y in from..to {
             self.one_row(&mut px[y * w..(y + 1) * w], y, place);
@@ -241,9 +246,7 @@ impl Renderer {
         let y = y_of(p);
         let enc = encode(t, &y);
         let mut e: [f32; L] = std::array::from_fn(|i| {
-            let x = (enc[i] * (TONE_N as f32 / TONE_MAX)).min(TONE_N as f32);
-            let k = x as usize;
-            self.tone[k] + (self.tone[k + 1] - self.tone[k]) * (x - k as f32)
+            between(&self.tone, enc[i] * (TONE_N as f32 / TONE_MAX), TONE_N)
         });
         if let Some(l) = &self.local {
             let (b, d) = (self.v.brilliance / 100.0, self.v.definition / 100.0 * 0.5);
@@ -304,8 +307,9 @@ fn encode(t: &Tables, y: &[f32; L]) -> [f32; L] {
 /// e^-x for x >= 0, good to about 0.0002.
 #[inline(always)]
 fn exp_neg(x: f32) -> f32 {
-    let x = (x * std::f32::consts::LOG2_E).min(30.0);
-    let whole = x as i32;
+    let x = (x * std::f32::consts::LOG2_E).max(0.0).min(30.0);
+    // Safe: x is between 0 and 30.
+    let whole = unsafe { x.to_int_unchecked::<i32>() };
     let f = -(x - whole as f32) * std::f32::consts::LN_2;
     let e = 1.0 + f * (1.0 + f * (0.5 + f * (0.16666667 + f * (0.041666667 + f * 0.008333333))));
     e * f32::from_bits(((127 - whole) as u32) << 23)
@@ -316,11 +320,9 @@ fn sample2(a: &Plane, b: &Plane, u: &[f32; L], v: &[f32; L]) -> ([f32; L], [f32;
     let (mw, mh) = ((a.w - 1) as f32, (a.h - 1) as f32);
     let (mut ra, mut rb) = ([0f32; L], [0f32; L]);
     for i in 0..L {
-        let x = (u[i] * a.w as f32 - 0.5).clamp(0.0, mw);
-        let y = (v[i] * a.h as f32 - 0.5).clamp(0.0, mh);
-        let (x0, y0) = (x as usize, y as usize);
+        let (x0, fx) = split(u[i] * a.w as f32 - 0.5, mw);
+        let (y0, fy) = split(v[i] * a.h as f32 - 0.5, mh);
         let (x1, y1) = ((x0 + 1).min(a.w - 1), (y0 + 1).min(a.h - 1));
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
         let k = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
         let at = [y0 * a.w + x0, y0 * a.w + x1, y1 * a.w + x0, y1 * a.w + x1];
         ra[i] = (0..4).map(|j| a.d[at[j]] * k[j]).sum();
@@ -388,6 +390,8 @@ fn denoise_red(px: &mut [Px], w: usize, long: f32, amount: f32) {
         let y0 = k * band;
         let (from, to) = (y0.saturating_sub(2 * r), (y0 + out.len() / w + 2 * r).min(h));
         guided_red(&rg[from * w..to * w], y0 - from, out, w, r, amount);
+        let t = tables();
+        out.iter_mut().for_each(|p| p[0] = t.linear(p[0]));
     });
 }
 
@@ -399,9 +403,8 @@ fn red_green(p: &[Px], o: &mut [[f32; 2]]) {
 }
 
 /// `src` holds encoded red and green for the rows of `out`, `skip` rows before them, and
-/// any rows after. Goes row by row, so only a few rows are in use at a time.
+/// any rows after. Writes encoded red. Goes row by row, so only a few rows are in use at a time.
 fn guided_red(src: &[[f32; 2]], skip: usize, out: &mut [Px], w: usize, r: usize, amount: f32) {
-    let t = tables();
     let n = src.len() / w;
     let mut raw = vec![[0f32; 4]; w];
     let mut means = RowBox::<4>::new(w, r, n);
@@ -428,7 +431,7 @@ fn guided_red(src: &[[f32; 2]], skip: usize, out: &mut [Px], w: usize, r: usize,
         let from = (y - skip) * w;
         for ((p, &[q, g]), s) in out[from..from + w].iter_mut().zip(&src[y * w..]).zip(&fits.sum) {
             let [a, b] = s.map(|v| v * fits.scale);
-            p[0] = t.linear(q + amount * (a * g + b - q));
+            p[0] = q + amount * (a * g + b - q);
         }
     }
 }
@@ -628,7 +631,8 @@ mod tests {
         let k = r.margin(long);
         for (a, b) in [(0usize, 50usize), (50, 120), (120, 200)] {
             let (from, to) = (a.saturating_sub(k), (b + k).min(200));
-            let mut px = img.d[from * 300..to * 300].to_vec();
+            let t = tables();
+            let mut px: Vec<Px> = img.d[from * 300..to * 300].iter().map(|p| p.map(|v| t.encoded(v))).collect();
             r.run_band(&mut px, 300, &whole.from_row(from), long, a - from..b - from);
             for i in 0..(b - a) * 300 {
                 let (p, q) = (px[(a - from) * 300 + i], all[a * 300 + i]);
