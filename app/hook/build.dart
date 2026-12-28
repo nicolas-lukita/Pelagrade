@@ -26,9 +26,9 @@ void main(List<String> args) => build(args, (input, output) async {
     // Android 15 and later can use 16 KB memory pages.
     environment['CARGO_TARGET_${key}_RUSTFLAGS'] = '-C link-arg=-Wl,-z,max-page-size=16384';
   } else if (code.targetOS == OS.iOS) {
-    environment['IPHONEOS_DEPLOYMENT_TARGET'] = '${code.iOS.deploymentVersion}';
+    environment['IPHONEOS_DEPLOYMENT_TARGET'] = _version(code.iOS.deploymentVersion);
   } else if (code.targetOS == OS.macOS) {
-    environment['MACOSX_DEPLOYMENT_TARGET'] = '${code.macOS.deploymentVersion}';
+    environment['MACOSX_DEPLOYMENT_TARGET'] = _version(code.macOS.deploymentVersion);
   }
 
   final cargo = _cargo(repo, environment);
@@ -70,6 +70,9 @@ void main(List<String> args) => build(args, (input, output) async {
     ]);
   }
 });
+
+/// Rust wants a plain number such as 13.0; AppleVersion's own text is not one.
+String _version(AppleVersion v) => '${v.major}.${v.minor}${v.patch == 0 ? '' : '.${v.patch}'}';
 
 /// Xcode starts builds with a short PATH, so look in the usual places too.
 /// A copy inside the repository (.tools/) wins, with its own rustup home.
