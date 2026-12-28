@@ -1,0 +1,22 @@
+[project]
+name = "pelagrade-auto"
+version = "0.1.0"
+description = "Pelagrade milestones 1 and 2: automatic underwater photo and video correction prototype"
+requires-python = ">=3.10"
+dependencies = ["numpy", "opencv-python-headless", "pillow"]
+
+[project.optional-dependencies]
+test = ["pytest", "scikit-image"]
+
+[project.scripts]
+pelagrade = "pelagrade_auto.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["pelagrade_auto"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
