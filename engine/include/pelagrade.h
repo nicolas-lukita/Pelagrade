@@ -39,11 +39,12 @@ typedef struct {
 void pg_string_free(char *s);
 void pg_image_free(PgImage *image);
 
-/* {"version","abi":1,"sliders":[{id,label,group,min,max,default}],
+/* {"version","abi":1,"sliders":[{id,label,group,min,max,default,step,bipolar}],
  *  "looks":[{id,label}],"video":{"desktop":bool,"ffmpeg":"path or empty"}} */
 char *pg_info(void);
 
-/* {"ffmpeg":"/path","ffprobe":"/path","threads":N}; every key is optional. */
+/* {"ffmpeg":"/path","ffprobe":"/path","threads":N,"tuning":{...}}; every key is optional.
+ * tuning takes any keys of src/tuning.json. Set threads before opening anything. */
 char *pg_configure(const char *options_json);
 
 /* ---- Files: photos everywhere, clips on desktop ---- */
@@ -73,7 +74,7 @@ char *pg_preview(uint64_t media, const char *edits_json, const char *options_jso
 char *pg_pick_white(uint64_t media, const char *edits_json, const char *options_json);
 
 /* options: {"path":"/out/file.jpg","format":"jpeg"|"tiff"|"png"|"hevc"|"prores",
- *           "quality":98,"overwrite":false}
+ *           "quality":98,"overwrite":false}   quality is for JPEG only
  * JPEG is 4:4:4; TIFF and PNG are 16-bit; clips are 10-bit with the audio copied.
  * An unedited JPEG exported as JPEG is copied byte for byte.
  * Job result: {"path","width","height","bytes"} */
@@ -100,6 +101,16 @@ char *pg_update(const char *edits_json, const char *change_json);
 /* Copy look, strength and manual changes from one edit to another item's own Auto edit.
  * options: {"geometry":false}. Returns {"edits":{...}} */
 char *pg_paste(const char *from_json, const char *onto_json, const char *options_json);
+
+/* ---- Playing a clip on desktop, corrected live (no sound) ---- */
+
+/* options: {"time":0,"max_width":960,"max_height":960}. Returns {"play":N,"width","height","fps"} */
+char *pg_play_start(uint64_t media, const char *options_json);
+/* The next frame. skip drops frames first, to catch up when drawing is slow. edits may change
+ * from call to call; NULL plays the original. Returns {"end":false,"time":seconds,...}, or
+ * {"end":true} with no image. */
+char *pg_play_next(uint64_t play, const char *edits_json, uint32_t skip, PgImage *image);
+void pg_play_free(uint64_t play);
 
 /* ---- Clips on phones: the app decodes and encodes, the engine does the color ---- */
 
