@@ -37,38 +37,55 @@ fn mirror(i: isize, n: usize) -> usize {
     (if i >= n as isize { p - i } else { i }) as usize
 }
 
-fn separable(a: &Plane, k: &[f32]) -> Plane {
+fn across(row: &[f32], k: &[f32], o: &mut [f32]) {
     let r = (k.len() / 2) as isize;
-    let mut tmp = vec![0f32; a.d.len()];
-    tmp.par_chunks_mut(a.w).zip(a.d.par_chunks(a.w)).for_each(|(o, row)| {
-        for (x, v) in o.iter_mut().enumerate() {
-            let x = x as isize;
-            *v = if x >= r && x + r < a.w as isize {
-                let s = &row[(x - r) as usize..=(x + r) as usize];
-                s.iter().zip(k).map(|(a, b)| a * b).sum()
-            } else {
-                k.iter().enumerate().map(|(i, c)| c * row[mirror(x + i as isize - r, a.w)]).sum()
-            };
+    let w = row.len();
+    for (x, v) in o.iter_mut().enumerate() {
+        let x = x as isize;
+        *v = if x >= r && x + r < w as isize {
+            row[(x - r) as usize..=(x + r) as usize].iter().zip(k).map(|(a, b)| a * b).sum()
+        } else {
+            k.iter().enumerate().map(|(i, c)| c * row[mirror(x + i as isize - r, w)]).sum()
+        };
+    }
+}
+
+fn down(src: &[f32], w: usize, h: usize, y: usize, k: &[f32], o: &mut [f32]) {
+    let r = (k.len() / 2) as isize;
+    for (i, c) in k.iter().enumerate() {
+        let s = mirror(y as isize + i as isize - r, h) * w;
+        for (v, t) in o.iter_mut().zip(&src[s..s + w]) {
+            *v += c * t;
         }
-    });
-    let mut out = vec![0f32; a.d.len()];
-    out.par_chunks_mut(a.w).enumerate().for_each(|(y, o)| {
-        for (i, c) in k.iter().enumerate() {
-            let s = mirror(y as isize + i as isize - r, a.h) * a.w;
-            for (v, t) in o.iter_mut().zip(&tmp[s..s + a.w]) {
-                *v += c * t;
-            }
-        }
-    });
-    Plane::new(a.w, a.h, out)
+    }
+}
+
+fn separable(a: &Plane, k: &[f32]) -> Plane {
+    let (w, h) = (a.w, a.h);
+    let (mut tmp, mut out) = (vec![0f32; w * h], vec![0f32; w * h]);
+    tmp.par_chunks_mut(w).zip(a.d.par_chunks(w)).for_each(|(o, row)| across(row, k, o));
+    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| down(&tmp, w, h, y, k, o));
+    Plane::new(w, h, out)
+}
+
+fn kernel(sigma: f32) -> Vec<f32> {
+    let r = (sigma * 4.0).round().max(1.0) as isize;
+    let k: Vec<f32> = (-r..=r).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+    let s: f32 = k.iter().sum();
+    k.iter().map(|v| v / s).collect()
 }
 
 pub fn gauss(a: &Plane, sigma: f32) -> Plane {
-    let r = (sigma * 4.0).round().max(1.0) as isize;
-    let mut k: Vec<f32> = (-r..=r).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
-    let s: f32 = k.iter().sum();
-    k.iter_mut().for_each(|v| *v /= s);
-    separable(a, &k)
+    separable(a, &kernel(sigma))
+}
+
+/// `gauss` without starting parallel work.
+pub fn gauss_here(a: &Plane, sigma: f32) -> Plane {
+    let (w, h, k) = (a.w, a.h, kernel(sigma));
+    let (mut tmp, mut out) = (vec![0f32; w * h], vec![0f32; w * h]);
+    tmp.chunks_mut(w).zip(a.d.chunks(w)).for_each(|(o, row)| across(row, &k, o));
+    out.chunks_mut(w).enumerate().for_each(|(y, o)| down(&tmp, w, h, y, &k, o));
+    Plane::new(w, h, out)
 }
 
 pub fn gauss_rgb(a: &Rgb, sigma: f32) -> Rgb {

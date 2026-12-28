@@ -11,8 +11,31 @@ Rust core for photo and video correction. The app calls it through the C interfa
 
 The library is called `pelagrade` (`libpelagrade.so`, `libpelagrade.dylib`, `libpelagrade.a`).
 It has no C dependencies, so phone targets only need `rustup target add` (and the NDK linker for
-Android). Desktop video uses the `ffmpeg` and `ffprobe` programs. The engine looks at
+Android). Measure speed with `cargo run --release --example bench photo.jpg` or `bench_clip clip.mp4`. Desktop video uses the `ffmpeg` and `ffprobe` programs. The engine looks at
 `pg_configure`, then PATH, then the usual Homebrew and Linux folders.
+
+## Command line
+
+    target/release/pelagrade fix ./dive-folder -o ./corrected
+    target/release/pelagrade            # all options
+
+It skips files that are already done, so an interrupted run can simply be started again.
+
+## Changing how Auto behaves
+
+All of Auto's taste numbers are in [src/tuning.json](src/tuning.json): strength of each step, brightness
+target, and the four looks. Try values without rebuilding: put only the changed keys in a file and add
+`--tuning my.json`, or pass them to `pg_configure` as `{"tuning": {...}}`.
+
+`lab/` holds the Python prototype this engine was ported from. The engine is now the reference; the
+prototype is not updated.
+
+## Limits
+
+- Rendering runs on the CPU. There is no GPU path yet.
+- Photos: JPEG, PNG and TIFF up to 150 megapixels. No HEIC or RAW. Colors are converted to sRGB.
+- Clips: BT.709 SDR. HLG, PQ and D-Log M are not supported.
+- Crop and rotation apply to photos only.
 
 ## The edits object
 

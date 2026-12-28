@@ -240,6 +240,26 @@ fn white_picker_makes_the_point_neutral() {
 }
 
 #[test]
+fn iphone_display_p3_photos_are_converted() {
+    let d = dir("p3");
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let px = [200u8, 100, 100].repeat(64 * 64);
+    let mut seen = vec![];
+    for (name, icc) in [("p3.jpg", Some(p3)), ("plain.jpg", None)] {
+        let mut e = jpeg_encoder::Encoder::new_file(d.join(name), 100).unwrap();
+        if let Some(i) = icc {
+            e.add_icc_profile(&i).unwrap();
+        }
+        e.encode(&px, 64, 64, jpeg_encoder::ColorType::Rgb).unwrap();
+        let (_, o) = preview(open(&d.join(name))["media"].as_u64().unwrap(), None, json!({}));
+        seen.push([o[0], o[1], o[2]]);
+    }
+    assert!(seen[1].iter().zip([200, 100, 100]).all(|(a, b)| a.abs_diff(b) <= 2), "{seen:?}");
+    // The same numbers mean a stronger red in Display P3: about 213, 94, 96 in sRGB.
+    assert!(seen[0].iter().zip([213, 94, 96]).all(|(a, b)| a.abs_diff(b) <= 3), "{seen:?}");
+}
+
+#[test]
 fn bad_input_gives_errors_not_crashes() {
     let d = dir("bad");
     let t = d.join("a.jpg");
@@ -410,6 +430,16 @@ fn phone_frames_match_desktop() {
     ok(unsafe { pg_render_frame(c(&e).as_ptr(), t as f64 / 30.0, &as_frame(&mut frames[t]), &mut o) });
     let (_, want) = preview(id, Some(&desktop), json!({"time": t as f64 / 30.0}));
     assert!(rgba.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 2));
+    // Every per-thread path at once, on a frame with many bands.
+    let sharp = update(&e, json!({"set": {"sharpness": 80, "noise": 80, "definition": 40}}));
+    let (bw, bh) = (3840usize, 2160usize);
+    let mut big = vec![0x80u8; bw * bh * 3];
+    let p = big.as_mut_ptr();
+    let f = |p: *mut u8| PgFrame { format: 2, width: bw as u32, height: bh as u32, stride: bw as u32 * 2, data: p, uv_stride: bw as u32 * 2, uv: unsafe { p.add(bw * bh * 2) }, full_range: 0 };
+    let sharp = c(&sharp);
+    for _ in 0..4 {
+        ok(unsafe { pg_render_frame(sharp.as_ptr(), 0.6, &f(p), &mut f(p)) });
+    }
     // In place, same format.
     let mut f = frames[t].clone();
     let a = as_frame(&mut f);

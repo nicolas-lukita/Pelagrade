@@ -1,5 +1,5 @@
 //! Video frames as cameras and phones store them: BT.709 YUV 4:2:0, 8 or 10 bits, or RGBA.
-use crate::color::{tables, Px};
+use crate::color::{tables, Px, Tables};
 use crate::error::{err, Result};
 use crate::render::dither;
 use rayon::prelude::*;
@@ -64,73 +64,153 @@ fn scale(full: bool) -> (f32, f32, f32) {
     if full { (0.0, 255.0, 255.0) } else { (16.0, 219.0, 224.0) }
 }
 
+impl View<'_> {
+    pub fn check(&self) -> Result<()> {
+        check(self.format, self.w, self.h, self.stride, self.uv_stride, self.data.len(), self.uv.len())
+    }
+
+    #[inline(always)]
+    fn sample(&self, d: &[u8], i: usize) -> f32 {
+        if self.format == Format::P010 {
+            u16::from_le_bytes([d[2 * i], d[2 * i + 1]]) as f32 * (1.0 / 256.0)
+        } else {
+            d[i] as f32
+        }
+    }
+
+    /// One pixel with plain chroma, for measuring.
+    #[inline(always)]
+    pub fn pixel(&self, x: usize, y: usize) -> Px {
+        let t = tables();
+        let row = &self.data[y * self.stride..];
+        if self.format == Format::Rgba8 {
+            return [0, 1, 2].map(|c| t.lin8[row[4 * x + c] as usize]);
+        }
+        let (off, ys, cs) = scale(self.full_range);
+        let c = &self.uv[(y / 2) * self.uv_stride..];
+        let k = x / 2 * 2;
+        let (u, v) = ((self.sample(c, k) - 128.0) / cs, (self.sample(c, k + 1) - 128.0) / cs);
+        to_rgb(t, (self.sample(row, x) - off) / ys, u, v)
+    }
+
+    /// Rows from `y0` on as linear light. The frame must have passed `check`.
+    pub fn read_rows(&self, y0: usize, out: &mut [Px]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            unsafe fn wide(f: &View, y0: usize, out: &mut [Px]) {
+                f.read_plain(y0, out)
+            }
+            return unsafe { wide(self, y0, out) };
+        }
+        self.read_plain(y0, out)
+    }
+
+    #[inline(always)]
+    fn read_plain(&self, y0: usize, out: &mut [Px]) {
+        let t = tables();
+        if self.format == Format::Rgba8 {
+            for (i, o) in out.chunks_exact_mut(self.w).enumerate() {
+                for (o, p) in o.iter_mut().zip(self.data[(y0 + i) * self.stride..].chunks_exact(4)) {
+                    *o = [t.lin8[p[0] as usize], t.lin8[p[1] as usize], t.lin8[p[2] as usize]];
+                }
+            }
+            return;
+        }
+        let (off, ys, cs) = scale(self.full_range);
+        let (cw, ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
+        let mut line = vec![[0f32; 2]; cw + 1];
+        for (i, o) in out.chunks_exact_mut(self.w).enumerate() {
+            // Chroma sits level with even columns and halfway between rows.
+            let y = y0 + i;
+            let near = y / 2;
+            let far = if y % 2 == 0 { near.saturating_sub(1) } else { (near + 1).min(ch - 1) };
+            let (a, b) = (&self.uv[near * self.uv_stride..], &self.uv[far * self.uv_stride..]);
+            for (x, l) in line[..cw].iter_mut().enumerate() {
+                for k in 0..2 {
+                    l[k] = (0.75 * self.sample(a, 2 * x + k) + 0.25 * self.sample(b, 2 * x + k) - 128.0) / cs;
+                }
+            }
+            line[cw] = line[cw - 1];
+            let row = &self.data[y * self.stride..];
+            for (x, o) in o.iter_mut().enumerate() {
+                let (c, n) = (line[x / 2], line[x.div_ceil(2)]);
+                *o = to_rgb(t, (self.sample(row, x) - off) / ys, 0.5 * (c[0] + n[0]), 0.5 * (c[1] + n[1]));
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn to_rgb(t: &Tables, l: f32, u: f32, v: f32) -> Px {
+    [t.linear(l + 1.5748 * v), t.linear(l - 0.187324 * u - 0.468124 * v), t.linear(l + 1.8556 * u)]
+}
+
 /// Read a frame as linear light.
 pub fn read(f: &View) -> Result<Vec<Px>> {
-    check(f.format, f.w, f.h, f.stride, f.uv_stride, f.data.len(), f.uv.len())?;
-    let t = tables();
+    f.check()?;
     let mut out = vec![[0f32; 3]; f.w * f.h];
-    if f.format == Format::Rgba8 {
-        out.par_chunks_mut(f.w).enumerate().for_each(|(y, o)| {
-            for (o, p) in o.iter_mut().zip(f.data[y * f.stride..].chunks_exact(4)) {
-                *o = [t.lin8[p[0] as usize], t.lin8[p[1] as usize], t.lin8[p[2] as usize]];
-            }
-        });
-        return Ok(out);
-    }
-    let deep = f.format == Format::P010;
-    let get = |d: &[u8], i: usize| -> f32 {
-        if deep { u16::from_le_bytes([d[2 * i], d[2 * i + 1]]) as f32 * (1.0 / 256.0) } else { d[i] as f32 }
-    };
-    let (off, ys, cs) = scale(f.full_range);
-    let (cw, ch) = (f.w.div_ceil(2), f.h.div_ceil(2));
-    out.par_chunks_mut(f.w).enumerate().for_each(|(y, o)| {
-        // Chroma sits level with even columns and halfway between rows.
-        let near = y / 2;
-        let far = if y % 2 == 0 { near.saturating_sub(1) } else { (near + 1).min(ch - 1) };
-        let (a, b) = (&f.uv[near * f.uv_stride..], &f.uv[far * f.uv_stride..]);
-        let line: Vec<[f32; 2]> = (0..cw)
-            .map(|x| {
-                let c = |k: usize| (0.75 * get(a, 2 * x + k) + 0.25 * get(b, 2 * x + k) - 128.0) / cs;
-                [c(0), c(1)]
-            })
-            .collect();
-        let row = &f.data[y * f.stride..];
-        for (x, o) in o.iter_mut().enumerate() {
-            let l = (get(row, x) - off) / ys;
-            let c = line[x / 2];
-            let n = if x % 2 == 0 { c } else { line[(x / 2 + 1).min(cw - 1)] };
-            let (u, v) = (0.5 * (c[0] + n[0]), 0.5 * (c[1] + n[1]));
-            *o = [
-                t.linear(l + 1.5748 * v),
-                t.linear(l - 0.187324 * u - 0.468124 * v),
-                t.linear(l + 1.8556 * u),
-            ];
-        }
-    });
+    out.par_chunks_mut(f.w * BAND).enumerate().for_each(|(i, o)| f.read_rows(i * BAND, o));
     Ok(out)
 }
 
-/// Write linear light into a frame.
-pub fn write(px: &[Px], f: &mut ViewMut) -> Result<()> {
+/// Rows handled together. Even, because two rows share their chroma.
+pub const BAND: usize = 48;
+
+/// Write a frame band by band. `fill` gives the linear pixels of the rows from `y0` on.
+pub fn write_bands(f: &mut ViewMut, fill: impl Fn(usize, &mut [Px]) + Sync) -> Result<()> {
     check(f.format, f.w, f.h, f.stride, f.uv_stride, f.data.len(), f.uv.len())?;
-    if px.len() != f.w * f.h {
-        return err("bad_argument", "input and output frames must have the same size");
+    let (w, h, format, full) = (f.w, f.h, f.format, f.full_range);
+    let (stride, uv_stride) = (f.stride, f.uv_stride);
+    let (n, uv_n) = sizes(format, h, stride, uv_stride);
+    let band = |(i, (d, uv)): (usize, (&mut [u8], &mut [u8]))| {
+        let y0 = i * BAND;
+        let rows = BAND.min(h - y0);
+        SCRATCH.with_borrow_mut(|px| {
+            px.resize(w * rows, [0.0; 3]);
+            fill(y0, px);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                #[target_feature(enable = "avx2")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn wide(p: &[Px], w: usize, y0: usize, f: Format, full: bool, d: &mut [u8], s: usize, uv: &mut [u8], us: usize) {
+                    write_rows(p, w, y0, f, full, d, s, uv, us)
+                }
+                return unsafe { wide(px, w, y0, format, full, d, stride, uv, uv_stride) };
+            }
+            write_rows(px, w, y0, format, full, d, stride, uv, uv_stride)
+        });
+    };
+    if format == Format::Rgba8 {
+        f.data[..n].par_chunks_mut(stride * BAND).map(|d| (d, &mut [][..])).enumerate().for_each(band);
+    } else {
+        f.data[..n].par_chunks_mut(stride * BAND).zip(f.uv[..uv_n].par_chunks_mut(uv_stride * BAND / 2)).enumerate().for_each(band);
     }
+    Ok(())
+}
+
+thread_local! {
+    /// Kept between frames, because asking for fresh memory every time is slow.
+    static SCRATCH: std::cell::RefCell<Vec<Px>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_rows(px: &[Px], w: usize, y0: usize, format: Format, full: bool, d: &mut [u8], stride: usize, uv: &mut [u8], uv_stride: usize) {
     let t = tables();
-    let w = f.w;
-    if f.format == Format::Rgba8 {
-        f.data.par_chunks_mut(f.stride).zip(px.par_chunks(w)).enumerate().for_each(|(y, (o, p))| {
+    if format == Format::Rgba8 {
+        for (i, (o, p)) in d.chunks_mut(stride).zip(px.chunks_exact(w)).enumerate() {
             for (x, (o, p)) in o.chunks_exact_mut(4).zip(p).enumerate() {
                 for c in 0..3 {
-                    o[c] = (t.encoded(p[c].min(1.0)) * 255.0 + 0.5 + dither(x, y, c)).clamp(0.0, 255.0) as u8;
+                    o[c] = (t.encoded(p[c].min(1.0)) * 255.0 + 0.5 + dither(x, y0 + i, c)).clamp(0.0, 255.0) as u8;
                 }
                 o[3] = 255;
             }
-        });
-        return Ok(());
+        }
+        return;
     }
-    let deep = f.format == Format::P010;
-    let (off, ys, cs) = scale(f.full_range);
+    let deep = format == Format::P010;
+    let (off, ys, cs) = scale(full);
     let put = |d: &mut [u8], i: usize, v: f32, n: f32| {
         if deep {
             let q = ((v * 4.0 + 0.5 + n).clamp(0.0, 1023.0) as u16) << 6;
@@ -139,34 +219,38 @@ pub fn write(px: &[Px], f: &mut ViewMut) -> Result<()> {
             d[i] = (v + 0.5 + n).clamp(0.0, 255.0) as u8;
         }
     };
-    let (stride, uv_stride) = (f.stride, f.uv_stride);
-    f.data
-        .par_chunks_mut(stride * 2)
-        .zip(f.uv.par_chunks_mut(uv_stride))
-        .zip(px.par_chunks(w * 2))
-        .enumerate()
-        .for_each(|(k, ((yo, uvo), p))| {
-            let rows = p.len() / w;
-            let mut c = vec![[0f32; 2]; w];
-            for r in 0..rows {
-                for x in 0..w {
-                    let q = p[r * w + x];
-                    let [r8, g8, b8] = q.map(|v| t.encoded(v.min(1.0)));
-                    let l = 0.2126 * r8 + 0.7152 * g8 + 0.0722 * b8;
-                    c[x][0] += (b8 - l) / 1.8556 / rows as f32;
-                    c[x][1] += (r8 - l) / 1.5748 / rows as f32;
-                    put(&mut yo[r * stride..], x, l * ys + off, dither(x, 2 * k + r, 0));
-                }
+    let mut c = vec![[0f32; 2]; w];
+    for (k, ((yo, uvo), p)) in d.chunks_mut(stride * 2).zip(uv.chunks_mut(uv_stride)).zip(px.chunks(w * 2)).enumerate() {
+        let rows = p.len() / w;
+        let y = y0 + 2 * k;
+        c.fill([0.0; 2]);
+        for r in 0..rows {
+            let line = &mut yo[r * stride..];
+            for (x, (q, c)) in p[r * w..(r + 1) * w].iter().zip(&mut c).enumerate() {
+                let [r8, g8, b8] = q.map(|v| t.encoded(v.min(1.0)));
+                let l = 0.2126 * r8 + 0.7152 * g8 + 0.0722 * b8;
+                c[0] += (b8 - l) / 1.8556 / rows as f32;
+                c[1] += (r8 - l) / 1.5748 / rows as f32;
+                put(line, x, l * ys + off, dither(x, y + r, 0));
             }
-            for x in 0..w.div_ceil(2) {
-                let (m, a, b) = (c[2 * x], c[(2 * x).saturating_sub(1)], c[(2 * x + 1).min(w - 1)]);
-                for i in 0..2 {
-                    let v = 0.5 * m[i] + 0.25 * (a[i] + b[i]);
-                    put(uvo, 2 * x + i, v * cs + 128.0, dither(x, k, i + 1));
-                }
+        }
+        for x in 0..w.div_ceil(2) {
+            let (m, a, b) = (c[2 * x], c[(2 * x).saturating_sub(1)], c[(2 * x + 1).min(w - 1)]);
+            for i in 0..2 {
+                let v = 0.5 * m[i] + 0.25 * (a[i] + b[i]);
+                put(uvo, 2 * x + i, v * cs + 128.0, dither(x, y / 2, i + 1));
             }
-        });
-    Ok(())
+        }
+    }
+}
+
+/// Write linear light into a frame.
+pub fn write(px: &[Px], f: &mut ViewMut) -> Result<()> {
+    if px.len() != f.w * f.h {
+        return err("bad_argument", "input and output frames must have the same size");
+    }
+    let w = f.w;
+    write_bands(f, |y0, o| o.copy_from_slice(&px[y0 * w..y0 * w + o.len()]))
 }
 
 #[cfg(test)]

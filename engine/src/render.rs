@@ -3,7 +3,7 @@
 use crate::analyze::{recover_red, remove_haze, weights, Measured, Weights};
 use crate::color::{from_oklab, luma, smoothstep, tables, to_oklab, Px, Tables, LUMA};
 use crate::edits::Values;
-use crate::plane::{gauss, sample, Plane, Rgb};
+use crate::plane::{gauss, gauss_here, sample, Plane, Rgb};
 use crate::tuning;
 use rayon::prelude::*;
 
@@ -22,6 +22,13 @@ impl Place {
     pub fn whole(w: usize, h: usize) -> Place {
         let (dx, dy) = (1.0 / w as f64, 1.0 / h as f64);
         Place { u: [dx, 0.0, 0.5 * dx], v: [0.0, dy, 0.5 * dy] }
+    }
+    /// The same map, counted from a later row.
+    pub fn from_row(&self, y: usize) -> Place {
+        let mut p = *self;
+        p.u[2] += p.u[1] * y as f64;
+        p.v[2] += p.v[1] * y as f64;
+        p
     }
     #[inline(always)]
     fn at(&self, x: usize, y: usize) -> (f32, f32) {
@@ -136,19 +143,53 @@ impl Renderer {
         }
         self.pixels(px, w, place);
         if self.v.sharpness > 0.0 {
-            sharpen(px, w, long, self.v.sharpness / 100.0);
+            sharpen(px, w, long, self.v.sharpness / 100.0, false);
+        }
+    }
+
+    /// Rows needed above and below a band so that its result equals the whole picture's.
+    pub fn margin(&self, long: f32) -> usize {
+        let noise = if self.v.noise > 0.0 { 2 * (long / 1000.0).round() as usize } else { 0 };
+        let sharp = if self.v.sharpness > 0.0 { (sharp_sigma(long) * 4.0).round() as usize } else { 0 };
+        noise + sharp
+    }
+
+    /// Render the rows in `want` on the current thread. `px` also holds up to `margin` rows
+    /// before and after them, which are left unfinished. `place` belongs to its first row.
+    pub fn run_band(&self, px: &mut [Px], w: usize, place: &Place, long: f32, want: std::ops::Range<usize>) {
+        if self.neutral {
+            return;
+        }
+        let rows = px.len() / w;
+        let r = (long / 1000.0).round() as usize;
+        let sharp = if self.v.sharpness > 0.0 { (sharp_sigma(long) * 4.0).round() as usize } else { 0 };
+        let (from, to) = (want.start.saturating_sub(sharp), (want.end + sharp).min(rows));
+        if self.v.noise > 0.0 && r > 0 {
+            RG.with_borrow_mut(|rg| {
+                rg.resize(px.len(), [0.0; 2]);
+                red_green(px, rg);
+                guided_red(rg, from, &mut px[from * w..to * w], w, r, self.v.noise / 100.0);
+            });
+        }
+        for y in from..to {
+            self.one_row(&mut px[y * w..(y + 1) * w], y, place);
+        }
+        if sharp > 0 {
+            sharpen(&mut px[from * w..to * w], w, long, self.v.sharpness / 100.0, true);
         }
     }
 
     fn pixels(&self, px: &mut [Px], w: usize, place: &Place) {
-        px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            #[cfg(target_arch = "x86_64")]
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // Same code and same results, only compiled for wider registers.
-                return unsafe { self.row_avx2(row, y, place) };
-            }
-            self.row(row, y, place);
-        });
+        px.par_chunks_mut(w).enumerate().for_each(|(y, row)| self.one_row(row, y, place));
+    }
+
+    fn one_row(&self, row: &mut [Px], y: usize, place: &Place) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // Same code and same results, only compiled for wider registers.
+            return unsafe { self.row_avx2(row, y, place) };
+        }
+        self.row(row, y, place);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -247,6 +288,11 @@ impl Renderer {
     }
 }
 
+thread_local! {
+    /// Kept between frames, because asking for fresh memory every time is slow.
+    static RG: std::cell::RefCell<Vec<[f32; 2]>> = const { std::cell::RefCell::new(vec![]) };
+}
+
 /// Pixels handled together.
 const L: usize = 16;
 
@@ -305,6 +351,11 @@ impl ColorStep {
             k *= 1.0 + self.water * 0.5 * blue;
             l *= 1.0 - self.water * 0.35 * blue;
         }
+        // Colors near the edge of what a screen can show have no room left. Pushing them
+        // further would turn strong orange into pink.
+        if k > 1.0 {
+            k = 1.0 + (k - 1.0) * (1.0 - 0.85 * smoothstep(0.12, 0.20, chroma));
+        }
         from_oklab([l, a * k.max(0.0), b * k.max(0.0)])
     }
 }
@@ -332,92 +383,148 @@ fn denoise_red(px: &mut [Px], w: usize, long: f32, amount: f32) {
     let band = 48.max(4 * r);
     // Bands read each other's edge rows, so take red and green out first.
     let mut rg = vec![[0f32; 2]; px.len()];
-    rg.par_chunks_mut(w).zip(px.par_chunks(w)).for_each(|(o, p)| {
-        let t = tables();
-        for (o, p) in o.iter_mut().zip(p) {
-            *o = [t.encoded(p[0]), t.encoded(p[1])];
-        }
-    });
+    rg.par_chunks_mut(w).zip(px.par_chunks(w)).for_each(|(o, p)| red_green(p, o));
     px.par_chunks_mut(w * band).enumerate().for_each(|(k, out)| {
-        let t = tables();
         let y0 = k * band;
-        let rows = out.len() / w;
-        let (from, to) = (y0.saturating_sub(2 * r), (y0 + rows + 2 * r).min(h));
-        let src = &rg[from * w..to * w];
-        let mut m: Vec<[f32; 4]> = src.iter().map(|&[q, g]| [g, q, g * q, g * g]).collect();
-        box_rows(&mut m, w, r);
-        let mut ab: Vec<[f32; 2]> = m
-            .iter()
-            .map(|&[g, q, gq, gg]| {
+        let (from, to) = (y0.saturating_sub(2 * r), (y0 + out.len() / w + 2 * r).min(h));
+        guided_red(&rg[from * w..to * w], y0 - from, out, w, r, amount);
+    });
+}
+
+fn red_green(p: &[Px], o: &mut [[f32; 2]]) {
+    let t = tables();
+    for (o, p) in o.iter_mut().zip(p) {
+        *o = [t.encoded(p[0]), t.encoded(p[1])];
+    }
+}
+
+/// `src` holds encoded red and green for the rows of `out`, `skip` rows before them, and
+/// any rows after. Goes row by row, so only a few rows are in use at a time.
+fn guided_red(src: &[[f32; 2]], skip: usize, out: &mut [Px], w: usize, r: usize, amount: f32) {
+    let t = tables();
+    let n = src.len() / w;
+    let mut raw = vec![[0f32; 4]; w];
+    let mut means = RowBox::<4>::new(w, r, n);
+    let mut fits = RowBox::<2>::new(w, r, n);
+    let mut fit = vec![[0f32; 2]; w];
+    for y in 0..skip + out.len() / w {
+        fits.advance(|_, row| {
+            means.advance(|k, row| {
+                for (o, &[q, g]) in raw.iter_mut().zip(&src[k * w..(k + 1) * w]) {
+                    *o = [g, q, g * q, g * g];
+                }
+                box_line(&raw, row, r);
+            });
+            for (o, s) in fit.iter_mut().zip(&means.sum) {
+                let [g, q, gq, gg] = s.map(|v| v * means.scale);
                 let a = (gq - g * q) / (gg - g * g + 2e-4);
-                [a, q - a * g]
-            })
-            .collect();
-        box_rows(&mut ab, w, r);
-        let skip = (y0 - from) * w;
-        for (i, p) in out.iter_mut().enumerate() {
-            let [q, g] = src[skip + i];
-            let [a, b] = ab[skip + i];
+                *o = [a, q - a * g];
+            }
+            box_line(&fit, row, r);
+        });
+        if y < skip {
+            continue;
+        }
+        let from = (y - skip) * w;
+        for ((p, &[q, g]), s) in out[from..from + w].iter_mut().zip(&src[y * w..]).zip(&fits.sum) {
+            let [a, b] = s.map(|v| v * fits.scale);
             p[0] = t.linear(q + amount * (a * g + b - q));
         }
-    });
+    }
 }
 
-/// Box average with radius r over interleaved values. Edges repeat.
-fn box_rows<const N: usize>(d: &mut [[f32; N]], w: usize, r: usize) {
-    let h = d.len() / w;
-    let n = 1.0 / ((2 * r + 1) * (2 * r + 1)) as f32;
-    let add = |s: &mut [f32; N], v: &[f32; N], k: f32| (0..N).for_each(|c| s[c] += k * v[c]);
-    let mut line = vec![[0f32; N]; w];
-    for row in d.chunks_exact_mut(w) {
-        line.copy_from_slice(row);
-        let mut s = [0f32; N];
-        for i in 0..=2 * r {
-            add(&mut s, &line[i.saturating_sub(r).min(w - 1)], 1.0);
-        }
-        for x in 0..w {
-            row[x] = s;
-            add(&mut s, &line[(x + r + 1).min(w - 1)], 1.0);
-            add(&mut s, &line[x.saturating_sub(r)], -1.0);
-        }
-    }
-    // Columns, keeping the last r + 1 original rows in a ring.
-    let mut ring: Vec<Vec<[f32; N]>> = vec![d[..w].to_vec(); r + 1];
-    let mut s = vec![[0f32; N]; w];
+/// Sum over 2r + 1 neighbors in a row. Edges repeat.
+#[inline(always)]
+fn box_line<const N: usize>(row: &[[f32; N]], out: &mut [[f32; N]], r: usize) {
+    let last = row.len() - 1;
+    let mut s = [0f32; N];
     for i in 0..=2 * r {
-        let y = i.saturating_sub(r).min(h - 1);
-        s.iter_mut().zip(&d[y * w..(y + 1) * w]).for_each(|(s, v)| add(s, v, 1.0));
+        let v = &row[i.saturating_sub(r).min(last)];
+        (0..N).for_each(|c| s[c] += v[c]);
     }
-    // Rows past the end repeat the last one, which must be kept before it is overwritten.
-    let last = d[(h - 1) * w..].to_vec();
-    for y in 0..h {
-        ring[y % (r + 1)].copy_from_slice(&d[y * w..(y + 1) * w]);
-        for (o, s) in d[y * w..(y + 1) * w].iter_mut().zip(&s) {
-            *o = s.map(|v| v * n);
+    for (x, o) in out.iter_mut().enumerate() {
+        *o = s;
+        let (a, b) = (&row[(x + r + 1).min(last)], &row[x.saturating_sub(r)]);
+        (0..N).for_each(|c| s[c] += a[c] - b[c]);
+    }
+}
+
+/// Running sum over 2r + 1 rows that are made on demand. Edges repeat.
+struct RowBox<const N: usize> {
+    w: usize,
+    r: usize,
+    n: usize,
+    ring: Vec<[f32; N]>,
+    sum: Vec<[f32; N]>,
+    /// Rows made so far, and rows finished so far.
+    made: usize,
+    y: usize,
+    scale: f32,
+}
+
+impl<const N: usize> RowBox<N> {
+    fn new(w: usize, r: usize, n: usize) -> Self {
+        let scale = 1.0 / ((2 * r + 1) * (2 * r + 1)) as f32;
+        RowBox { w, r, n, ring: vec![[0.0; N]; w * (2 * r + 2)], sum: vec![[0.0; N]; w], made: 0, y: 0, scale }
+    }
+    fn at(&self, k: usize) -> std::ops::Range<usize> {
+        let i = k % (2 * self.r + 2) * self.w;
+        i..i + self.w
+    }
+    /// Move to the next row; `make` fills row k. Afterwards `sum` belongs to that row.
+    #[inline(always)]
+    fn advance(&mut self, mut make: impl FnMut(usize, &mut [[f32; N]])) {
+        let need = (self.y + self.r).min(self.n - 1);
+        while self.made <= need {
+            let slot = self.at(self.made);
+            make(self.made, &mut self.ring[slot]);
+            self.made += 1;
         }
-        let old = &ring[if y >= r { (y - r) % (r + 1) } else { 0 }];
-        let next = if y + r + 1 < h { &d[(y + r + 1) * w..(y + r + 2) * w] } else { &last[..] };
-        for ((s, a), b) in s.iter_mut().zip(next).zip(old) {
-            for c in 0..N {
-                s[c] += a[c] - b[c];
+        if self.y == 0 {
+            for i in 0..=2 * self.r {
+                let slot = self.at(i.saturating_sub(self.r).min(self.n - 1));
+                for (s, v) in self.sum.iter_mut().zip(&self.ring[slot]) {
+                    (0..N).for_each(|c| s[c] += v[c]);
+                }
+            }
+        } else {
+            let (a, b) = (self.at(need), self.at((self.y - 1).saturating_sub(self.r)));
+            for ((s, a), b) in self.sum.iter_mut().zip(&self.ring[a]).zip(&self.ring[b]) {
+                (0..N).for_each(|c| s[c] += a[c] - b[c]);
             }
         }
+        self.y += 1;
     }
 }
 
-fn sharpen(px: &mut [Px], w: usize, long: f32, amount: f32) {
+fn sharp_sigma(long: f32) -> f32 {
+    (long / 3500.0).clamp(0.5, 3.0)
+}
+
+/// Runs on the current thread when called for a band: bands use per-thread buffers, so
+/// they must not start parallel work of their own.
+fn sharpen(px: &mut [Px], w: usize, long: f32, amount: f32, band: bool) {
     let h = px.len() / w;
     let t = tables();
-    let y = Plane::new(w, h, px.par_iter().map(|&p| t.encoded(luma(p))).collect());
-    let blur = gauss(&y, (long / 3500.0).clamp(0.5, 3.0));
-    px.par_iter_mut().enumerate().for_each(|(i, p)| {
-        let d = y.d[i] - blur.d[i];
+    let y = |p: &Px| t.encoded(luma(*p));
+    let fix = |p: &mut Px, y: f32, blur: f32| {
+        let d = y - blur;
         // Leave tiny differences alone (noise) and limit large ones (halos).
         let d = d.signum() * (d.abs() - 0.004).max(0.0).min(0.12);
-        let e = (y.d[i] + 1.5 * amount * d).clamp(0.0, 1.0);
-        let k = t.linear(e) / t.linear(y.d[i]).max(1e-4);
+        let e = (y + 1.5 * amount * d).clamp(0.0, 1.0);
+        let k = t.linear(e) / t.linear(y).max(1e-4);
         *p = fit_gamut(p.map(|c| c * k.min(4.0)));
-    });
+    };
+    let sigma = sharp_sigma(long);
+    if band {
+        let y = Plane::new(w, h, px.iter().map(y).collect());
+        let blur = gauss_here(&y, sigma);
+        px.iter_mut().zip(y.d.iter().zip(&blur.d)).for_each(|(p, (y, b))| fix(p, *y, *b));
+    } else {
+        let y = Plane::new(w, h, px.par_iter().map(y).collect());
+        let blur = gauss(&y, sigma);
+        px.par_iter_mut().zip(y.d.par_iter().zip(&blur.d)).for_each(|(p, (y, b))| fix(p, *y, *b));
+    }
 }
 
 /// Repeatable noise in -0.5..0.5, to hide banding when bits are dropped.
@@ -489,13 +596,13 @@ mod tests {
     }
 
     #[test]
-    fn box_rows_averages() {
+    fn row_box_averages() {
         let (w, h) = (23, 17);
         let at = |x: usize, y: usize| ((x * 31 + y * 57) % 19) as f32;
         for r in [1usize, 3, 5] {
-            let mut d: Vec<[f32; 1]> = (0..w * h).map(|i| [at(i % w, i / w)]).collect();
-            box_rows(&mut d, w, r);
+            let mut b = RowBox::<1>::new(w, r, h);
             for y in 0..h {
+                b.advance(|k, o| box_line(&(0..w).map(|x| [at(x, k)]).collect::<Vec<_>>(), o, r));
                 for x in 0..w {
                     let mut s = 0.0;
                     for j in 0..=2 * r {
@@ -503,9 +610,29 @@ mod tests {
                             s += at((x + i).saturating_sub(r).min(w - 1), (y + j).saturating_sub(r).min(h - 1));
                         }
                     }
-                    let want = s / ((2 * r + 1) * (2 * r + 1)) as f32;
-                    assert!((d[y * w + x][0] - want).abs() < 1e-3, "{r} {x} {y}");
+                    assert!((b.sum[x][0] - s).abs() < 1e-2, "{r} {x} {y}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bands_equal_the_whole_picture() {
+        let img = picture(300, 200);
+        let m = Measured { gains: [1.8, 0.9, 0.8], red_gap: 0.1, ..Measured::default() };
+        let v = Values { cast: 80.0, red: 80.0, noise: 60.0, sharpness: 50.0, definition: 30.0, ..Values::default() };
+        let r = Renderer::new(v, m, &img);
+        let (whole, long) = (Place::whole(300, 200), 3000.0);
+        let mut all = img.d.clone();
+        r.run(&mut all, 300, &whole, long);
+        let k = r.margin(long);
+        for (a, b) in [(0usize, 50usize), (50, 120), (120, 200)] {
+            let (from, to) = (a.saturating_sub(k), (b + k).min(200));
+            let mut px = img.d[from * 300..to * 300].to_vec();
+            r.run_band(&mut px, 300, &whole.from_row(from), long, a - from..b - from);
+            for i in 0..(b - a) * 300 {
+                let (p, q) = (px[(a - from) * 300 + i], all[a * 300 + i]);
+                assert!((0..3).all(|c| (p[c] - q[c]).abs() < 1e-3), "{a} {i} {p:?} {q:?}");
             }
         }
     }

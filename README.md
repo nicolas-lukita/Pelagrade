@@ -3,5 +3,6 @@
 Automatic color correction and grading for underwater photos and video.
 Drop in a dive folder, let Auto correct everything, review and export. Manual adjustment is optional.
 
-- `lab/`: Python prototype of Auto for photos and video. See [lab/README.md](lab/README.md) for how to run it.
-- Later: a Rust engine and a Flutter desktop app.
+- `engine/`: Rust core for photos and video, with a command line tool. See [engine/README.md](engine/README.md).
+- `app/`: Flutter app for desktop and phones.
+- `lab/`: the first Python prototype, kept for trying ideas.

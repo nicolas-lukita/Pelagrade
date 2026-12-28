@@ -215,7 +215,7 @@ pub fn auto(c: &Clip, progress: &dyn Fn(f32) -> bool) -> Result<Measurement> {
     let mut scan = Scan::new(c.fps);
     let mut i = 0;
     while let Some(b) = r.next()? {
-        scan.push(i as f64 / c.fps, &Rgb::new(w, h, frame::read(&view(&b, w, h))?))?;
+        scan.push(i as f64 / c.fps, &small_copy(&view(&b, w, h))?)?;
         i += 1;
         if !progress((i as f32 / c.frames as f32).min(0.99)) {
             return err("cancelled", "cancelled");
@@ -227,12 +227,46 @@ pub fn auto(c: &Clip, progress: &dyn Fn(f32) -> bool) -> Result<Measurement> {
     scan.finish()
 }
 
-/// Correct one frame in place of its linear pixels.
-pub fn render_frame(px: &mut [Px], w: usize, h: usize, e: &Edits, seconds: f64) {
+/// The analysis copy of a frame.
+pub fn small_copy(f: &View) -> Result<Rgb> {
+    let (w, h) = (f.w, f.h);
+    if w.max(h) <= 2 * SMALL {
+        let px = frame::read(f)?;
+        return Ok(shrink(w, h, SMALL, 1, |x, y| px[y * w + x]));
+    }
+    f.check()?;
     let step = (w.max(h) / 1500).max(1);
-    let small = shrink(w, h, SMALL, step, |x, y| px[y * w + x]);
+    Ok(shrink(w, h, SMALL, step, |x, y| f.pixel(x, y)))
+}
+
+/// Correct one frame. Works through bands of rows that fit in the processor cache.
+pub fn render_frame(f: &View, out: &mut ViewMut, e: Option<&Edits>, seconds: f64) -> Result<()> {
+    f.check()?;
+    let (w, h) = (f.w, f.h);
+    if (w, h) != (out.w, out.h) {
+        return err("bad_argument", "input and output frames must have the same size");
+    }
+    let Some(e) = e else { return frame::write_bands(out, |y0, o| f.read_rows(y0, o)) };
+    let small = small_copy(f)?;
     let (v, m) = e.at(seconds);
-    Renderer::new(v, m, &small).run(px, w, &Place::whole(w, h), w.max(h) as f32);
+    let r = Renderer::new(v, m, &small);
+    let (long, whole) = (w.max(h) as f32, Place::whole(w, h));
+    let margin = r.margin(long);
+    frame::write_bands(out, |y0, o| {
+        let rows = o.len() / w;
+        let (from, to) = (y0.saturating_sub(margin), (y0 + rows + margin).min(h));
+        BAND.with_borrow_mut(|px| {
+            px.resize((to - from) * w, [0.0; 3]);
+            f.read_rows(from, px);
+            r.run_band(px, w, &whole.from_row(from), long, y0 - from..y0 - from + rows);
+            let skip = (y0 - from) * w;
+            o.copy_from_slice(&px[skip..skip + o.len()]);
+        })
+    })
+}
+
+thread_local! {
+    static BAND: std::cell::RefCell<Vec<Px>> = const { std::cell::RefCell::new(vec![]) };
 }
 
 struct Encoder {
@@ -350,13 +384,12 @@ pub fn export(c: &Clip, e: &Edits, o: &Export, out: &Path, progress: &(dyn Fn(f3
         let mut i = 0usize;
         let mut run = || -> Result<()> {
             for b in &from_reader {
-                let mut b = b?;
-                let t = start + i as f64 / c.fps;
-                let mut px = frame::read(&view(&b, w, h))?;
-                render_frame(&mut px, w, h, e, t);
-                let (data, uv) = b.split_at_mut(w * h * 2);
-                frame::write(&px, &mut ViewMut { format: Format::P010, w, h, stride: w * 2, data, uv_stride: w * 2, uv, full_range: false })?;
-                if to_writer.send(b).is_err() {
+                let b = b?;
+                let mut o = vec![0u8; b.len()];
+                let (data, uv) = o.split_at_mut(w * h * 2);
+                let mut to = ViewMut { format: Format::P010, w, h, stride: w * 2, data, uv_stride: w * 2, uv, full_range: false };
+                render_frame(&view(&b, w, h), &mut to, Some(e), start + i as f64 / c.fps)?;
+                if to_writer.send(o).is_err() {
                     return Ok(()); // the encoder stopped; its own message follows below
                 }
                 i += 1;
