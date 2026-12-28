@@ -20,6 +20,7 @@ class PhotoCanvas extends ConsumerStatefulWidget {
     required this.item,
     this.time = 0,
     this.moving = false,
+    this.playing = false,
     this.uncropped = false,
     this.compare = Compare.off,
     this.picking = false,
@@ -31,6 +32,7 @@ class PhotoCanvas extends ConsumerStatefulWidget {
   final Item item;
   final double time;
   final bool moving;
+  final bool playing;
 
   /// The whole frame without zoom, for the crop screen.
   final bool uncropped;
@@ -142,6 +144,8 @@ class _PhotoCanvasState extends ConsumerState<PhotoCanvas> {
           original: original,
           uncropped: widget.uncropped,
           moving: widget.moving,
+          // The before view would compete for the same decoder.
+          playing: widget.playing && !original,
         );
 
         final comparing = widget.compare != Compare.off || _held;

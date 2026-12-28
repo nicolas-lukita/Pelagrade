@@ -10,7 +10,6 @@ void main(List<String> args) => build(args, (input, output) async {
   final code = input.config.code;
   final repo = input.packageRoot.resolve('../');
   final engine = Directory.fromUri(repo.resolve('engine/'));
-  if (!File.fromUri(engine.uri.resolve('Cargo.toml')).existsSync()) return; // TEMP
   final target = _target(code);
   final targetDir = Directory.fromUri(input.outputDirectoryShared.resolve('cargo/'));
 

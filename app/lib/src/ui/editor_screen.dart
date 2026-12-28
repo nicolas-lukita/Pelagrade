@@ -151,6 +151,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
       item: item,
       time: _time,
       moving: _dragging || _playing,
+      playing: _playing,
       uncropped: cropping,
       compare: _compare,
       picking: _picking,

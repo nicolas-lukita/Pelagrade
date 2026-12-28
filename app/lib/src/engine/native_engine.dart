@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:math' as math;
 
 import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
@@ -40,6 +41,10 @@ class NativeEngine implements Engine {
 
   @override
   void close(MediaInfo media) {
+    if (_run case final run? when run.media == media.handle && !media.system) {
+      pgPlayFree(run.id);
+      _run = null;
+    }
     if (!media.system) pgClose(media.handle);
   }
 
@@ -56,9 +61,10 @@ class NativeEngine implements Engine {
   @override
   Future<Picture> preview(MediaInfo media, Edits? edits, PreviewRequest request) async {
     if (media.system) return _system!.preview(media, edits, request);
-    final address = await _previews.run(
-      _previewWork(media.handle, edits == null ? null : jsonEncode(edits.json), jsonEncode(request.toJson())),
-    );
+    final text = edits == null ? null : jsonEncode(edits.json);
+    final address = media.kind == MediaKind.clip && request.playing
+        ? await _playNext(media, request.original ? null : text, request)
+        : await _previews.run(_previewWork(media.handle, text, jsonEncode(request.toJson())));
     final image = Pointer<PgImage>.fromAddress(address);
     try {
       final ref = image.ref;
@@ -68,6 +74,44 @@ class NativeEngine implements Engine {
       calloc.free(image);
     }
   }
+
+  _Run? _run;
+
+  /// Continues the run of frames that is playing, or starts one.
+  Future<int> _playNext(MediaInfo media, String? edits, PreviewRequest r) async {
+    var run = _run;
+    if (run == null || !run.reaches(media, r)) {
+      if (run != null) pgPlayFree(run.id);
+      _run = null;
+      final options = jsonEncode({'time': r.time, 'max_width': r.maxWidth, 'max_height': r.maxHeight});
+      final started = await _previews.run(_playStartWork(media.handle, options));
+      run = _run = _Run((started['play'] as num).toInt(), media.handle, r, media.fps);
+    }
+    final skip = run.last == null ? 0 : math.max(0, ((r.time - run.last!) * run.fps).round() - 1);
+    final (time, address) = await _previews.run(_playNextWork(run.id, edits, skip));
+    run.last = time ?? r.time;
+    if (time != null) return address;
+    return _previews.run(_previewWork(media.handle, edits, jsonEncode(r.toJson())));
+  }
+
+  static Map<String, dynamic> Function() _playStartWork(int media, String options) =>
+      () => _with([options], (a) => pgPlayStart(media, a[0]));
+
+  /// The frame's time and image, or null at the end of the clip.
+  static (double?, int) Function() _playNextWork(int play, String? edits, int skip) => () {
+    final image = calloc<PgImage>();
+    try {
+      final reply = _with([edits], (a) => pgPlayNext(play, a[0], skip, image));
+      if (reply['end'] == true) {
+        calloc.free(image);
+        return (null, 0);
+      }
+      return ((reply['time'] as num).toDouble(), image.address);
+    } catch (_) {
+      calloc.free(image);
+      rethrow;
+    }
+  };
 
   // Static, so the closure sent to the worker captures nothing but plain values.
   static int Function() _previewWork(int media, String? edits, String options) => () {
@@ -166,6 +210,22 @@ class NativeEngine implements Engine {
       if (job != null && !result.isCompleted) pgJobCancel(job);
     });
   }
+}
+
+/// A clip that is playing through ffmpeg.
+class _Run {
+  _Run(this.id, this.media, this.request, this.fps);
+  final int id;
+  final int media;
+  final PreviewRequest request;
+  final double fps;
+  double? last;
+
+  bool reaches(MediaInfo m, PreviewRequest r) =>
+      m.handle == media &&
+      r.maxWidth == request.maxWidth &&
+      r.maxHeight == request.maxHeight &&
+      (last == null || (r.time >= last! - 0.5 / fps && r.time < last! + 1));
 }
 
 /// Calls [call] with C copies of [texts] and returns the engine's reply.

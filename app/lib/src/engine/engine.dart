@@ -228,6 +228,7 @@ class PreviewRequest {
     this.time = 0,
     this.original = false,
     this.uncropped = false,
+    this.playing = false,
   });
 
   final int maxWidth;
@@ -238,6 +239,9 @@ class PreviewRequest {
   final double time;
   final bool original;
   final bool uncropped;
+
+  /// Part of a run of frames going forward, so the decoder should keep its place.
+  final bool playing;
 
   Map<String, Object?> toJson() => {
     'max_width': maxWidth,

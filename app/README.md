@@ -11,7 +11,8 @@ Clips on Linux also need FFmpeg. macOS and phones use the system's own video too
     rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android   # phones only
     cd app
     flutter run -d macos        # or linux, or a connected phone
-    flutter test
+    flutter test                                   # logic, screens and engine bindings
+    flutter test integration_test -d <device>      # clips and screens on a real device or simulator
 
 `flutter build` and `flutter run` compile the engine themselves (`hook/build.dart`).
 

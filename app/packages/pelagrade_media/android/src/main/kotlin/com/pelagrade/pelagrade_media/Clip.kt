@@ -378,7 +378,7 @@ private fun openEncoder(clip: Clip): Pair<MediaCodec, Boolean> {
     val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
     val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         .filter { it.isEncoder && mime in it.supportedTypes }
-        .filter { it.getCapabilitiesForType(mime).videoCapabilities.isSizeSupported(clip.width, clip.height) }
+        .filter { it.getCapabilitiesForType(mime).videoCapabilities!!.isSizeSupported(clip.width, clip.height) }
     for (ten in listOf(true, false)) {
         val color = if (ten) CodecCapabilities.COLOR_FormatYUVP010 else CodecCapabilities.COLOR_FormatYUV420Flexible
         for (choice in encoders) {
@@ -390,7 +390,7 @@ private fun openEncoder(clip: Clip): Pair<MediaCodec, Boolean> {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, color)
                 // A little above the source, because this is a second encoding.
                 val rate = max(clip.bitrate * 1.2, floor).toInt()
-                setInteger(MediaFormat.KEY_BIT_RATE, can.videoCapabilities.bitrateRange.clamp(rate))
+                setInteger(MediaFormat.KEY_BIT_RATE, can.videoCapabilities!!.bitrateRange.clamp(rate))
                 setInteger(MediaFormat.KEY_FRAME_RATE, max(1, clip.fps.roundToInt()))
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)

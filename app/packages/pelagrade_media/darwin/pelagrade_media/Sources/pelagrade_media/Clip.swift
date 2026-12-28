@@ -278,7 +278,7 @@ func exportClip(
     }
     if reader.status == .failed { throw FrameSource.failure(reader.error) }
     video.markAsFinished()
-    audioDone.wait()
+    await finished(audioDone)
     if let sound, sound.0.status == .failed { throw FrameSource.failure(sound.0.error) }
     await writer.finishWriting()
     if writer.status != .completed { throw writeFailure(writer) }
@@ -288,10 +288,14 @@ func exportClip(
       video.markAsFinished()
       writer.cancelWriting()
     }
-    audioDone.wait()
+    await finished(audioDone)
     try? FileManager.default.removeItem(at: url)
     throw error
   }
+}
+
+private func finished(_ group: DispatchGroup) async {
+  await withCheckedContinuation { done in group.notify(queue: .global()) { done.resume() } }
 }
 
 private func waitUntilReady(_ input: AVAssetWriterInput, _ writer: AVAssetWriter, _ stopped: () -> Bool) {

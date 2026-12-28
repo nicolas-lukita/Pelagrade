@@ -61,6 +61,15 @@ external Pointer<Utf8> pgUpdate(Pointer<Utf8> edits, Pointer<Utf8> change);
 @Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>(symbol: 'pg_paste')
 external Pointer<Utf8> pgPaste(Pointer<Utf8> from, Pointer<Utf8> onto, Pointer<Utf8> options);
 
+@Native<Pointer<Utf8> Function(Uint64, Pointer<Utf8>)>(symbol: 'pg_play_start')
+external Pointer<Utf8> pgPlayStart(int media, Pointer<Utf8> options);
+
+@Native<Pointer<Utf8> Function(Uint64, Pointer<Utf8>, Uint32, Pointer<PgImage>)>(symbol: 'pg_play_next')
+external Pointer<Utf8> pgPlayNext(int play, Pointer<Utf8> edits, int skip, Pointer<PgImage> image);
+
+@Native<Void Function(Uint64)>(symbol: 'pg_play_free')
+external void pgPlayFree(int play);
+
 @Native<Pointer<Utf8> Function(Pointer<Utf8>)>(symbol: 'pg_scan_new')
 external Pointer<Utf8> pgScanNew(Pointer<Utf8> info);
 

@@ -20,6 +20,7 @@ class Shot {
     this.original = false,
     this.uncropped = false,
     this.moving = false,
+    this.playing = false,
   });
 
   final String path;
@@ -34,6 +35,7 @@ class Shot {
 
   /// While a slider moves or a clip plays, speed matters more than sharpness.
   final bool moving;
+  final bool playing;
 
   // The original only changes with crop and rotation, not with every slider step.
   Object? get _look => original ? edits?.geometry : edits?.json;
@@ -47,7 +49,8 @@ class Shot {
       o.time == time &&
       o.original == original &&
       o.uncropped == uncropped &&
-      o.moving == moving;
+      o.moving == moving &&
+      o.playing == playing;
 }
 
 /// Renders the newest [Shot] and skips the ones that were replaced meanwhile.
@@ -110,6 +113,7 @@ class PreviewController extends ChangeNotifier {
               time: shot.time,
               original: shot.original,
               uncropped: shot.uncropped,
+              playing: shot.playing,
             ),
           ),
         );
@@ -141,6 +145,8 @@ class PreviewController extends ChangeNotifier {
   }
 
   ui.Size _renderSize(Shot shot) {
+    // One size for the whole run, because the decoder starts over when it changes.
+    if (shot.playing) return const ui.Size(1280, 1280);
     if (!shot.moving) return shot.size;
     final mp = shot.size.width * shot.size.height / 1e6;
     final scale = math.sqrt((_budget / (_msPerMegapixel * mp)).clamp(0.05, 1.0));
