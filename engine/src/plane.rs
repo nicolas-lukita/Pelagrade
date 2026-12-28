@@ -1,5 +1,5 @@
 //! Small image helpers used on the 512 px analysis copy.
-use crate::color::Px;
+use crate::color::{split, Px};
 use rayon::prelude::*;
 
 #[derive(Clone, Debug, Default)]
@@ -133,9 +133,8 @@ pub fn boxed(a: &Plane, r: usize) -> Plane {
 pub fn sample(a: &Plane, u: f32, v: f32) -> f32 {
     let x = (u * a.w as f32 - 0.5).clamp(0.0, (a.w - 1) as f32);
     let y = (v * a.h as f32 - 0.5).clamp(0.0, (a.h - 1) as f32);
-    let (x0, y0) = (x as usize, y as usize);
+    let ((x0, fx), (y0, fy)) = (split(x, (a.w - 1) as f32), split(y, (a.h - 1) as f32));
     let (x1, y1) = ((x0 + 1).min(a.w - 1), (y0 + 1).min(a.h - 1));
-    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
     let t = a.d[y0 * a.w + x0] * (1.0 - fx) + a.d[y0 * a.w + x1] * fx;
     let b = a.d[y1 * a.w + x0] * (1.0 - fx) + a.d[y1 * a.w + x1] * fx;
     t * (1.0 - fy) + b * fy

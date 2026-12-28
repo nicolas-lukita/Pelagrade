@@ -38,20 +38,37 @@ pub fn tables() -> &'static Tables {
     })
 }
 
+/// Position in a table of `n` steps: whole part and fraction. NaN becomes 0.
+/// Skips Rust's checked float conversion, which the compiler cannot vectorize.
+#[inline(always)]
+#[allow(clippy::manual_clamp)] // clamp() would let NaN through
+pub fn split(x: f32, n: f32) -> (usize, f32) {
+    let x = x.max(0.0).min(n);
+    // Safe: x is between 0 and n, and n is a small table size.
+    let i = unsafe { x.to_int_unchecked::<i32>() };
+    (i as usize, x - i as f32)
+}
+
+/// Read between two table entries. The table has at least n + 2 entries.
+#[inline(always)]
+pub fn between(table: &[f32], x: f32, n: usize) -> f32 {
+    debug_assert!(table.len() >= n + 2);
+    let (i, f) = split(x, n as f32);
+    // Safe: split limits i to n.
+    let (a, b) = unsafe { (*table.get_unchecked(i), *table.get_unchecked(i + 1)) };
+    a + (b - a) * f
+}
+
 impl Tables {
     /// Encoded 0..1 to linear.
     #[inline(always)]
     pub fn linear(&self, v: f32) -> f32 {
-        let x = v.clamp(0.0, 1.0) * N as f32;
-        let i = x as usize;
-        self.lin[i] + (self.lin[i + 1] - self.lin[i]) * (x - i as f32)
+        between(&self.lin, v * N as f32, N)
     }
     /// Linear to encoded. Values above 2 are clamped there.
     #[inline(always)]
     pub fn encoded(&self, v: f32) -> f32 {
-        let x = v.clamp(0.0, ENC_MAX) * (ENC_N as f32 / ENC_MAX);
-        let i = x as usize;
-        self.enc[i] + (self.enc[i + 1] - self.enc[i]) * (x - i as f32)
+        between(&self.enc, v * (ENC_N as f32 / ENC_MAX), ENC_N)
     }
 }
 
