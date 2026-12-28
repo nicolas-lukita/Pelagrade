@@ -1,12 +1,15 @@
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pelagrade/main.dart';
+import 'package:pelagrade/src/engine/bindings.dart';
 import 'package:pelagrade/src/engine/engine.dart';
 import 'package:pelagrade/src/engine/native_engine.dart';
 import 'package:pelagrade/src/state/library.dart';
@@ -85,6 +88,19 @@ void main() {
   testWidgets('H.264 clip with sound', (t) => t.runAsync(() => check('swim.mp4', h264Sound, turned: false, bits: 8)));
   testWidgets('10-bit HEVC clip stored on its side', (t) => t.runAsync(() => check('turned.mp4', hevcTurned, turned: true, bits: 10)));
 
+  testWidgets('4K clip: time for color alone and for a whole export', (t) => t.runAsync(() async {
+    final media = await engine.open(write('uhd.mp4', hevc4k).path);
+    expect((media.width, media.height, media.bits), (3840, 2160, 10));
+    final edits = await engine.auto(media).result;
+    debugPrint('4K color alone: ${_colorTime(jsonEncode(edits.json))} ms a frame');
+
+    final watch = Stopwatch()..start();
+    final out = await engine.export(media, edits, ExportRequest('${folder.path}/out_uhd.mp4', ExportFormat.hevc)).result;
+    expect((out.width, out.height), (3840, 2160));
+    debugPrint('4K export: ${(watch.elapsedMilliseconds / 30).round()} ms a frame, with decoding and encoding');
+    engine.close(media);
+  }), timeout: const Timeout(Duration(minutes: 5)));
+
   testWidgets('import, Auto, adjust by hand', (t) async {
     final storage = Storage(Directory('${folder.path}/library'));
     final c = ProviderContainer(
@@ -105,6 +121,55 @@ void main() {
     expect(find.text('Exposure'), findsWidgets);
   });
 }
+
+/// PgFrame in engine/include/pelagrade.h.
+final class _Frame extends Struct {
+  @Uint32()
+  external int format, width, height, stride;
+  external Pointer<Uint8> data;
+  @Uint32()
+  external int uvStride;
+  external Pointer<Uint8> uv;
+  @Uint32()
+  external int fullRange;
+}
+
+/// Average milliseconds to correct one 10-bit 4K frame, after one to warm up.
+int _colorTime(String edits) => using((arena) {
+  const width = 3840, height = 2160, row = width * 2, p010 = 2;
+  Pointer<_Frame> frame() {
+    final data = arena<Uint8>(row * height * 3 ~/ 2);
+    final samples = data.cast<Uint16>().asTypedList(width * height * 3 ~/ 2);
+    for (var i = 0; i < samples.length; i++) {
+      samples[i] = (300 + i % 400) << 6;
+    }
+    final f = arena<_Frame>();
+    f.ref
+      ..format = p010
+      ..width = width
+      ..height = height
+      ..stride = row
+      ..data = data
+      ..uvStride = row
+      ..uv = data + row * height
+      ..fullRange = 0;
+    return f;
+  }
+
+  final input = frame(), output = frame(), text = edits.toNativeUtf8(allocator: arena);
+  void render(int i) {
+    final reply = pgRenderFrame(text, i / 30, input.cast(), output.cast());
+    expect(reply.toDartString(), isNot(contains('"error"')));
+    pgStringFree(reply);
+  }
+
+  render(0);
+  final watch = Stopwatch()..start();
+  for (var i = 1; i <= 10; i++) {
+    render(i);
+  }
+  return watch.elapsedMilliseconds ~/ 10;
+});
 
 Future<double> _difference(Picture a, Picture b) async {
   final x = (await a.image.toByteData())!.buffer.asUint8List(), y = (await b.image.toByteData())!.buffer.asUint8List();
