@@ -1,0 +1,66 @@
+name: App
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.50.4
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', cache: true }
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build libgtk-3-dev ffmpeg xvfb
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: engine }
+      - run: flutter pub get
+        working-directory: app
+      - run: flutter analyze
+        working-directory: app
+      - run: flutter test
+        working-directory: app
+      - run: flutter build linux --release
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with: { name: pelagrade-linux, path: app/build/linux/x64/release/bundle }
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', cache: true }
+      - run: rustup target add aarch64-linux-android
+      - run: flutter build apk --release --target-platform android-arm64
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with: { name: pelagrade-android, path: app/build/app/outputs/flutter-apk/app-release.apk }
+
+  apple:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', cache: true }
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios
+      - run: flutter build macos --release
+        working-directory: app
+      - run: flutter build ios --release --no-codesign
+        working-directory: app
+      - run: ditto -c -k --keepParent app/build/macos/Build/Products/Release/Pelagrade.app Pelagrade-mac.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: pelagrade-mac, path: Pelagrade-mac.zip }
