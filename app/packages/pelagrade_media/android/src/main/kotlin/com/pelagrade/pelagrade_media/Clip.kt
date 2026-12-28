@@ -9,6 +9,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
+import android.util.Log
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.max
@@ -91,6 +92,7 @@ internal class Decoder(private val clip: Clip, private val startUs: Long, privat
     private val extractor = MediaExtractor()
     private val track: Int
     private val names: Iterator<String>
+    private val tooDeep: Boolean
     private var codec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
     private var fed = false
@@ -106,6 +108,7 @@ internal class Decoder(private val clip: Clip, private val startUs: Long, privat
         val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder && mime in it.supportedTypes }
         // Decoders that say they can do this profile come first.
         val able = all.filter { runCatching { it.getCapabilitiesForType(mime).isFormatSupported(plainFormat()) }.getOrDefault(false) }
+        tooDeep = clip.bits == 10 && able.isEmpty()
         names = (able + (all - able.toSet())).map { it.name }.iterator()
         open(null)
     }
@@ -139,8 +142,11 @@ internal class Decoder(private val clip: Clip, private val startUs: Long, privat
             }
         }
         close()
-        val detail = (problem as? MediaCodec.CodecException)?.diagnosticInfo ?: problem?.message
-        throw MediaError("decode_failed", "This phone could not decode the clip." + if (detail.isNullOrBlank()) "" else " ($detail)")
+        Log.w("pelagrade_media", "No decoder worked for the clip", problem)
+        throw MediaError(
+            "decode_failed",
+            if (tooDeep) "This phone cannot decode 10-bit clips." else "This phone could not decode the clip.",
+        )
     }
 
     fun next(): Frame? {

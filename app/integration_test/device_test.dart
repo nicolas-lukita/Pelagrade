@@ -85,10 +85,20 @@ void main() {
       ..close(again);
   }
 
-  testWidgets('H.264 clip with sound', (t) => t.runAsync(() => check('swim.mp4', h264Sound, turned: false, bits: 8)));
-  testWidgets('10-bit HEVC clip stored on its side', (t) => t.runAsync(() => check('turned.mp4', hevcTurned, turned: true, bits: 10)));
+  /// The Android emulator has no 10-bit decoder. Real phones that lack one are rare, and get the same message.
+  Future<void> tenBit(Future<void> Function() body) async {
+    try {
+      await body();
+    } on EngineException catch (e) {
+      if (!Platform.isAndroid || !e.message.contains('cannot decode 10-bit')) rethrow;
+      markTestSkipped(e.message);
+    }
+  }
 
-  testWidgets('4K clip: time for color alone and for a whole export', (t) => t.runAsync(() async {
+  testWidgets('H.264 clip with sound', (t) => t.runAsync(() => check('swim.mp4', h264Sound, turned: false, bits: 8)));
+  testWidgets('10-bit HEVC clip stored on its side', (t) => t.runAsync(() => tenBit(() => check('turned.mp4', hevcTurned, turned: true, bits: 10))));
+
+  testWidgets('4K clip: time for color alone and for a whole export', (t) => t.runAsync(() => tenBit(() async {
     final media = await engine.open(write('uhd.mp4', hevc4k).path);
     expect((media.width, media.height, media.bits), (3840, 2160, 10));
     final edits = await engine.auto(media).result;
@@ -106,7 +116,7 @@ void main() {
       debugPrint('4K export: not possible here. ${e.message}');
     }
     engine.close(media);
-  }), timeout: const Timeout(Duration(minutes: 5)));
+  })), timeout: const Timeout(Duration(minutes: 5)));
 
   testWidgets('import, Auto, adjust by hand', (t) async {
     final storage = Storage(Directory('${folder.path}/library'));
