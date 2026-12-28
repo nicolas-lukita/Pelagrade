@@ -112,7 +112,7 @@ class PelagradeMediaPlugin :
         } catch (e: OutOfMemoryError) {
             main.post { result.error("memory", "There is not enough memory for this clip.", null) }
         } catch (e: Exception) {
-            main.post { result.error("media", e.message ?: e.javaClass.simpleName, null) }
+            main.post { result.error("media", e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName, null) }
         }
     }
 

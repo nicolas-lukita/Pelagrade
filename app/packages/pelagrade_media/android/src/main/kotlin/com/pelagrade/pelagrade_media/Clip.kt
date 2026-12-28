@@ -83,39 +83,79 @@ internal fun MediaFormat.int(key: String, fallback: Int) = if (containsKey(key))
 /** One decoded frame, packed for the engine. [data] is reused for the next frame. */
 internal class Frame(val seconds: Double, val timeUs: Long, val data: ByteBuffer, val w: Int, val h: Int, val format: Int)
 
-/** Decodes a clip from a point in time to the end, in order. */
-internal class Decoder(private val clip: Clip, startUs: Long, private val step: Int) {
+/**
+ * Decodes a clip from a point in time to the end, in order. If a decoder gives up
+ * before its first frame, the phone's next one is tried.
+ */
+internal class Decoder(private val clip: Clip, private val startUs: Long, private val step: Int) {
     private val extractor = MediaExtractor()
-    private val codec: MediaCodec
+    private val track: Int
+    private val names: Iterator<String>
+    private var codec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
     private var fed = false
     private var finished = false
+    private var started = false
     private var buffer: ByteBuffer? = null
 
     init {
         extractor.setDataSource(clip.path)
-        val track = extractor.find("video/")!!
+        track = extractor.find("video/")!!
         extractor.selectTrack(track)
-        if (startUs > 0) extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-        val format = extractor.getTrackFormat(track)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        codec = MediaCodec.createDecoderByType(mime)
-        val formats = codec.codecInfo.getCapabilitiesForType(mime).colorFormats
-        val ten = clip.bits == 10 && CodecCapabilities.COLOR_FormatYUVP010 in formats
-        format.setInteger(
-            MediaFormat.KEY_COLOR_FORMAT,
-            if (ten) CodecCapabilities.COLOR_FormatYUVP010 else CodecCapabilities.COLOR_FormatYUV420Flexible,
-        )
-        try {
-            codec.configure(format, null, null, 0)
-            codec.start()
-        } catch (e: Exception) {
-            close()
-            throw MediaError("decode_failed", "This phone could not decode the clip.")
+        val mime = extractor.getTrackFormat(track).getString(MediaFormat.KEY_MIME)!!
+        val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { !it.isEncoder && mime in it.supportedTypes }
+        // Decoders that say they can do this profile come first.
+        val able = all.filter { runCatching { it.getCapabilitiesForType(mime).isFormatSupported(plainFormat()) }.getOrDefault(false) }
+        names = (able + (all - able.toSet())).map { it.name }.iterator()
+        open(null)
+    }
+
+    /** The track without its frame rate, which makes some phones refuse. */
+    private fun plainFormat() = extractor.getTrackFormat(track).apply { setString(MediaFormat.KEY_FRAME_RATE, null) }
+
+    /** Starts the next decoder that accepts the clip, from the start position. */
+    private fun open(cause: Exception?) {
+        stop()
+        var problem = cause
+        while (names.hasNext()) {
+            try {
+                val c = MediaCodec.createByCodecName(names.next()).also { codec = it }
+                val format = extractor.getTrackFormat(track)
+                val formats = c.codecInfo.getCapabilitiesForType(format.getString(MediaFormat.KEY_MIME)!!).colorFormats
+                val ten = clip.bits == 10 && CodecCapabilities.COLOR_FormatYUVP010 in formats
+                format.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    if (ten) CodecCapabilities.COLOR_FormatYUVP010 else CodecCapabilities.COLOR_FormatYUV420Flexible,
+                )
+                extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                fed = false
+                finished = false
+                c.configure(format, null, null, 0)
+                c.start()
+                return
+            } catch (e: Exception) {
+                problem = e
+                stop()
+            }
         }
+        close()
+        val detail = (problem as? MediaCodec.CodecException)?.diagnosticInfo ?: problem?.message
+        throw MediaError("decode_failed", "This phone could not decode the clip." + if (detail.isNullOrBlank()) "" else " ($detail)")
     }
 
     fun next(): Frame? {
+        while (true) {
+            try {
+                return decode()?.also { started = true }
+            } catch (e: IllegalStateException) { // includes CodecException
+                if (started) throw MediaError("decode_failed", "This phone stopped decoding the clip partway.")
+                open(e)
+            }
+        }
+    }
+
+    private fun decode(): Frame? {
+        val codec = codec!!
         while (!finished) {
             if (!fed) {
                 val i = codec.dequeueInputBuffer(0)
@@ -156,9 +196,16 @@ internal class Decoder(private val clip: Clip, startUs: Long, private val step: 
         return Frame(time / 1e6, time, out, w, h, if (ten) Native.P010 else Native.NV12)
     }
 
+    private fun stop() {
+        codec?.let { c ->
+            runCatching { c.stop() }
+            c.release()
+        }
+        codec = null
+    }
+
     fun close() {
-        runCatching { codec.stop() }
-        codec.release()
+        stop()
         extractor.release()
     }
 }
@@ -180,9 +227,11 @@ internal class FrameSource(val path: String, val step: Int) {
         // The first frame that is due, to within half a frame.
         var frame: Frame
         do {
-            frame = decoder!!.next() ?: run {
+            frame = try {
+                decoder!!.next() ?: throw MediaError("decode_failed", "This part of the clip could not be decoded.")
+            } catch (e: MediaError) {
                 close()
-                throw MediaError("decode_failed", "This part of the clip could not be decoded.")
+                throw e
             }
         } while (frame.seconds < wanted - 0.5 / max(1.0, clip.fps))
         last = frame.seconds

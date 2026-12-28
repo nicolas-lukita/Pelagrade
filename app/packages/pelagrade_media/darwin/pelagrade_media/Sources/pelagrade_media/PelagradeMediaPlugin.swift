@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import Foundation
 
 #if os(iOS)
@@ -185,22 +186,18 @@ public class PelagradeMediaPlugin: NSObject, FlutterPlugin {
 /// Rotates RGBA pixels clockwise by quarter turns.
 func turn(_ pixels: Data, _ w: Int, _ h: Int, _ turns: Int) -> Data {
   if turns == 0 { return pixels }
+  let swap = turns % 2 == 1
   var out = Data(count: pixels.count)
   out.withUnsafeMutableBytes { target in
     pixels.withUnsafeBytes { source in
-      let to = target.bindMemory(to: UInt32.self)
-      let from = source.bindMemory(to: UInt32.self)
-      for y in 0..<h {
-        for x in 0..<w {
-          let at: Int
-          switch turns {
-          case 1: at = x * h + (h - 1 - y)
-          case 2: at = (h - 1 - y) * w + (w - 1 - x)
-          default: at = (w - 1 - x) * h + y
-          }
-          to[at] = from[y * w + x]
-        }
-      }
+      var from = vImage_Buffer(
+        data: UnsafeMutableRawPointer(mutating: source.baseAddress!), height: vImagePixelCount(h),
+        width: vImagePixelCount(w), rowBytes: w * 4)
+      var to = vImage_Buffer(
+        data: target.baseAddress!, height: vImagePixelCount(swap ? w : h), width: vImagePixelCount(swap ? h : w),
+        rowBytes: (swap ? h : w) * 4)
+      // vImage counts quarter turns the other way round.
+      _ = vImageRotate90_ARGB8888(&from, &to, UInt8(4 - turns), [0, 0, 0, 0], vImage_Flags(kvImageNoFlags))
     }
   }
   return out
