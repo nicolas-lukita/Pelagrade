@@ -1,12 +1,11 @@
 //! Open media, previews, jobs and exports: everything the C interface and the command line share.
-use crate::analyze::{analyze, SMALL};
+use crate::analyze::analyze;
 use crate::clip::{self, Clip};
 use crate::color::Px;
 use crate::edits::{Edits, Geometry, Measurement};
 use crate::error::{err, Error, Result};
-use crate::frame::{self, View};
+use crate::frame::{Format, View, ViewMut};
 use crate::photo::{self, Photo, PreviewOptions};
-use crate::plane::shrink;
 use crate::render::{Place, Renderer};
 use crate::scan::Scan;
 use crate::tuning;
@@ -393,11 +392,12 @@ pub fn play_next(id: u64, e: Option<&Edits>, skip: u32) -> Result<Option<(Shown,
     let t = p.start + p.next as f64 / p.fps;
     p.next += 1;
     let (w, h) = (p.reader.w, p.reader.h);
-    let mut px = frame::read(&clip::view(&b, w, h))?;
-    if let Some(e) = e {
-        clip::render_frame(&mut px, w, h, e, t);
-    }
-    Ok(Some((Shown { rgba: photo::to_rgba(&px), w, h }, t)))
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut to = ViewMut {
+        format: Format::Rgba8, w, h, stride: w * 4, data: &mut rgba, uv_stride: 0, uv: &mut [], full_range: false,
+    };
+    clip::render_frame(&clip::view(&b, w, h), &mut to, e, t)?;
+    Ok(Some((Shown { rgba, w, h }, t)))
 }
 
 pub fn play_free(id: u64) {
@@ -422,9 +422,7 @@ pub fn scan_frame(id: u64, seconds: f64, f: &View) -> Result<()> {
     if !seconds.is_finite() {
         return err("bad_argument", "seconds must be a number");
     }
-    let px = frame::read(f)?;
-    let step = (f.w.max(f.h) / 1500).max(1);
-    let small = shrink(f.w, f.h, SMALL, step, |x, y| px[y * f.w + x]);
+    let small = clip::small_copy(f)?;
     let r = lock(&s).push(seconds, &small);
     r
 }

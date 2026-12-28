@@ -118,13 +118,6 @@ unsafe fn planes(f: &PgFrame) -> Result<(Format, usize, usize)> {
     Ok((fmt, a, b))
 }
 
-unsafe fn read_frame(f: *const PgFrame) -> Result<Vec<crate::color::Px>> {
-    if f.is_null() {
-        return err("bad_argument", "frame is missing");
-    }
-    frame::read(&as_view(&*f)?)
-}
-
 unsafe fn as_view<'a>(f: &PgFrame) -> Result<View<'a>> {
     let (format, a, b) = planes(f)?;
     Ok(View {
@@ -305,31 +298,38 @@ pub extern "C" fn pg_scan_free(scan: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn pg_render_frame(e: *const c_char, seconds: f64, input: *const PgFrame, out: *mut PgFrame) -> *mut c_char {
     reply(|| {
-        let mut px = read_frame(input)?;
-        if out.is_null() {
-            return err("bad_argument", "output frame is missing");
+        if input.is_null() || out.is_null() {
+            return err("bad_argument", "both frames are needed");
         }
-        // The input is fully read by now, so both may share memory.
-        let (i, o) = (&*input, &*out);
-        if (i.width, i.height) != (o.width, o.height) {
-            return err("bad_argument", "input and output frames must have the same size");
-        }
-        let (w, h) = (o.width as usize, o.height as usize);
-        if let Some(e) = edits(e)? {
-            crate::clip::render_frame(&mut px, w, h, &e, if seconds.is_finite() { seconds } else { 0.0 });
-        }
+        let e = edits(e)?;
+        let mut v = as_view(&*input)?;
+        let o = &*out;
         let (format, a, b) = planes(o)?;
+        // Rows are read again after others are written, so shared memory needs a copy.
+        let ends = |p: *const u8, n: usize| (p as usize, p as usize + n);
+        let hit = |x: (usize, usize), y: (usize, usize)| x.0 < y.1 && y.0 < x.1;
+        let (od, ou) = (ends(o.data, a), ends(o.uv, b));
+        let shared = [v.data, v.uv].iter().any(|s| {
+            let s = ends(s.as_ptr(), s.len());
+            hit(s, od) || hit(s, ou)
+        });
+        let copy;
+        if shared {
+            copy = (v.data.to_vec(), v.uv.to_vec());
+            (v.data, v.uv) = (&copy.0, &copy.1);
+        }
         let mut none = [0u8; 0];
-        frame::write(&px, &mut ViewMut {
+        let mut to = ViewMut {
             format,
-            w,
-            h,
+            w: o.width as usize,
+            h: o.height as usize,
             stride: o.stride as usize,
             data: std::slice::from_raw_parts_mut(o.data, a),
             uv_stride: o.uv_stride as usize,
             uv: if b == 0 { &mut none } else { std::slice::from_raw_parts_mut(o.uv, b) },
             full_range: o.full_range != 0,
-        })?;
-        Ok(json!({}))
+        };
+        let seconds = if seconds.is_finite() { seconds } else { 0.0 };
+        crate::clip::render_frame(&v, &mut to, e.as_deref(), seconds).map(|_| json!({}))
     })
 }
