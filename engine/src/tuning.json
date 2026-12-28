@@ -1,0 +1,28 @@
+{
+  "haze": 50,
+  "red": 100,
+  "max_red_gain": 4.0,
+  "min_blue_gain": 0.35,
+  "max_blue_gain": 2.5,
+  "protect_water": 0.6,
+  "unsure_trust": 0.7,
+  "strobe_restraint": 0.85,
+  "backlit_restraint": 0.75,
+  "target_mid": 0.42,
+  "exposure_gain": 90,
+  "exposure_min": -20,
+  "exposure_max": 35,
+  "shadow_start": 0.30,
+  "shadow_gain": 120,
+  "shadow_max": 30,
+  "contrast": 8,
+  "saturation": 8,
+  "noise_per_red_gain": 30,
+  "smooth_seconds": 5,
+  "looks": {
+    "natural": {},
+    "vivid": { "contrast": 18, "saturation": 16, "reds": 22 },
+    "deep_blue": { "exposure": -8, "contrast": 14, "saturation": 4, "water": 30 },
+    "macro": { "contrast": 14, "saturation": 6, "definition": 25 }
+  }
+}
