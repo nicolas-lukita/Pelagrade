@@ -38,6 +38,13 @@ void main() {
     expect(await library().add([setup.dive]), 0, reason: 'nothing is added twice');
   });
 
+  test('adding a folder again skips earlier exports', () async {
+    for (final name in ['reef_pelagrade.jpg', 'reef_pelagrade_2.jpg']) {
+      File(setup.file('Pelagrade/$name')).createSync(recursive: true);
+    }
+    expect(await library().add([setup.dive]), 4);
+  });
+
   test('one drag is one undo step, and undo restores the exact edits', () async {
     await library().add([setup.file('reef.jpg')]);
     await settled(c);

@@ -72,7 +72,8 @@ class Library extends Notifier<LibraryState> {
     for (final path in paths) {
       if (await FileSystemEntity.isDirectory(path)) {
         await for (final f in Directory(path).list(recursive: true).handleError((_) {})) {
-          if (f is File) found.add(f.path);
+          // A folder often holds earlier results. Correcting those again would ruin them.
+          if (f is File && !_ownResult.hasMatch(p.basename(f.path))) found.add(f.path);
         }
       } else {
         found.add(path);
@@ -93,6 +94,8 @@ class Library extends Notifier<LibraryState> {
     unawaited(_run());
     return added.length;
   }
+
+  static final _ownResult = RegExp(r'_pelagrade(_\d+)?\.[^.]+$');
 
   static MediaKind? kindOf(String path) {
     if (p.basename(path).startsWith('.')) return null;
