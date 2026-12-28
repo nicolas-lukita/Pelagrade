@@ -226,7 +226,7 @@ class _Status extends StatelessWidget {
             ),
             if (state.toCheck > 0)
               FilterChip(
-                label: Text('Check these ${state.toCheck}'),
+                label: Text('${state.toCheck} to check'),
                 tooltip: 'Auto was unsure about these and changed less',
                 selected: onlyCheck,
                 onSelected: (_) => onCheck(),

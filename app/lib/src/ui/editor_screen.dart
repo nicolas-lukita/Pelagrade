@@ -882,13 +882,19 @@ class _LabeledSlider extends StatelessWidget {
         SizedBox(
           height: 32,
           child: CustomPaint(
-            painter: _MarkPainter(mark == null ? null : (mark! - min) / (max - min)),
+            painter: _TrackPainter(
+              from: (0.0.clamp(min, max) - min) / (max - min),
+              to: (value - min) / (max - min),
+              mark: mark == null ? null : (mark! - min) / (max - min),
+            ),
             child: Slider(
+              activeColor: Colors.transparent,
+              inactiveColor: Colors.transparent,
+              thumbColor: Tone.text,
               padding: const EdgeInsets.symmetric(horizontal: 7),
               value: value,
               min: min,
               max: max,
-              secondaryTrackValue: null,
               semanticFormatterCallback: (v) => '$label ${v.round()}',
               onChangeStart: (_) => onStart(),
               onChanged: onChanged,
@@ -901,17 +907,26 @@ class _LabeledSlider extends StatelessWidget {
   );
 }
 
-class _MarkPainter extends CustomPainter {
-  _MarkPainter(this.at);
-  final double? at;
+/// The track, filled from zero to the value, and a dot at Auto's value.
+class _TrackPainter extends CustomPainter {
+  _TrackPainter({required this.from, required this.to, required this.mark});
+  final double from, to;
+  final double? mark;
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (at case final a?) {
-      canvas.drawCircle(Offset(7 + (size.width - 14) * a.clamp(0, 1), 5), 2, Paint()..color = Tone.quiet);
-    }
+    double x(double part) => 7 + (size.width - 14) * part.clamp(0, 1);
+    final y = size.height / 2;
+    final line = Paint()
+      ..strokeWidth = 3
+      ..strokeCap = StrokeCap.round
+      ..color = Tone.line;
+    canvas
+      ..drawLine(Offset(x(0), y), Offset(x(1), y), line)
+      ..drawLine(Offset(x(from), y), Offset(x(to), y), line..color = Tone.accent);
+    if (mark case final m?) canvas.drawCircle(Offset(x(m), 5), 2, Paint()..color = Tone.quiet);
   }
 
   @override
-  bool shouldRepaint(_MarkPainter old) => old.at != at;
+  bool shouldRepaint(_TrackPainter old) => old.from != from || old.to != to || old.mark != mark;
 }
