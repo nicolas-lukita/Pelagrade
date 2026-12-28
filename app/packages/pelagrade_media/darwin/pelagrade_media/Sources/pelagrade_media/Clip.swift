@@ -198,12 +198,16 @@ func exportClip(
     settings[AVVideoCodecKey] = AVVideoCodecType.proRes422HQ
   } else {
     settings[AVVideoCodecKey] = AVVideoCodecType.hevc
-    settings[AVVideoCompressionPropertiesKey] = [
-      // A little above the source, because this is a second encoding.
-      AVVideoAverageBitRateKey: Int(max(clip.bitrate * 1.2, 20_000_000 * clip.stored.width * clip.stored.height / (1920 * 1080))),
+    // A little above the source, because this is a second encoding.
+    let pixels = Double(clip.stored.width) * Double(clip.stored.height)
+    let floor: Double = 20_000_000 * pixels / 2_073_600  // 20 Mbit/s at 1920 x 1080
+    let bitrate: Double = max(clip.bitrate * 1.2, floor)
+    let compression: [String: Any] = [
+      AVVideoAverageBitRateKey: Int(bitrate),
       AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String,
       AVVideoExpectedSourceFrameRateKey: Int(clip.fps.rounded()),
-    ] as [String: Any]
+    ]
+    settings[AVVideoCompressionPropertiesKey] = compression
   }
   let video = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
   video.expectsMediaDataInRealTime = false
