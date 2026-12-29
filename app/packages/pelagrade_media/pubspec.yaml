@@ -1,0 +1,25 @@
+name: pelagrade_media
+description: Decodes and encodes clips with the system's own tools, and picks photos on phones.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.14.4
+  flutter: '>=3.50.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.pelagrade.pelagrade_media
+        pluginClass: PelagradeMediaPlugin
+      ios:
+        pluginClass: PelagradeMediaPlugin
+        sharedDarwinSource: true
+      macos:
+        pluginClass: PelagradeMediaPlugin
+        sharedDarwinSource: true
